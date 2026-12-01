@@ -164,7 +164,8 @@ class GuardedAdapter:
 
     def export_farfield(self, output_dir: Path, cuts: list[str],
                         frequencies: list[float] | None = None,
-                        include_directivity: bool = False) -> dict[str, Any]:
+                        include_directivity: bool = False, realized_gain_run_id: str | None = None,
+                        realized_gain_sphere: str | None = None) -> dict[str, Any]:
         arguments = {
             "project_name": self.project_name,
             "design_name": self.design_name,
@@ -183,6 +184,10 @@ class GuardedAdapter:
             arguments["frequencies_ghz"] = list(frequencies)
         if include_directivity:
             arguments["include_directivity"] = True
+        if realized_gain_run_id is not None:
+            arguments["realized_gain_run_id"] = realized_gain_run_id
+            if realized_gain_sphere is not None:
+                arguments["realized_gain_sphere"] = realized_gain_sphere
         return self._call("export_farfield_report", arguments)
 
     def analyze_setup(self, setup_name: str) -> dict[str, Any]:

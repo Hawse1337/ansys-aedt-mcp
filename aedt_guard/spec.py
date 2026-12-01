@@ -141,6 +141,11 @@ def validate_spec(spec: dict[str, Any]) -> list[str]:
     if not isinstance(evaluation, dict):
         problems.append("evaluation must be an object")
     else:
+        if not isinstance(evaluation.get("include_realized_gain_grid", False), bool):
+            problems.append("evaluation.include_realized_gain_grid must be a boolean")
+        sphere = evaluation.get("realized_gain_sphere")
+        if sphere is not None and (not isinstance(sphere, str) or not sphere.strip()):
+            problems.append("evaluation.realized_gain_sphere must be a non-empty sphere name")
         for key, default in DEFAULT_EVALUATION.items():
             value = evaluation.get(key, default)
             if key == "theta_cut_phi_deg":

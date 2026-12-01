@@ -3,6 +3,26 @@
 本文件说明 v1.6/v1.7 新增的“规格 + 评测 + 受控运行”层：它建立在 v1.5 的求解证据工具之上，
 把“Agent 自由调用 AEDT”变成“Agent 只能在规格与状态机内提交候选”。
 
+## 分频段 S11 和原生实现增益网格
+
+下面是可用于 `spec_create` 的 `metrics` 和 `evaluation` 参数，工程的 `frequency_ghz` 为 `[5, 8]`。每个 S11 指标使用独立的 ID、频段和门槛。成功回执的 `metrics` 和缓存回执的 `metric_checks` 都按该 ID 索引。报告反映导出曲线中的采样点；频段内完全没有数据时，该项缺证。
+
+```json
+{
+  "metrics": [
+    {"id": "s11_low", "kind": "s11", "unit": "dB", "band_ghz": [5, 6], "operator": "<=", "target": -15},
+    {"id": "s11_high", "kind": "s11", "unit": "dB", "band_ghz": [7, 8], "operator": "<=", "target": -10}
+  ],
+  "evaluation": {
+    "include_realized_gain_grid": true,
+    "realized_gain_sphere": "Infinite Sphere1",
+    "frequencies_ghz": [5, 6, 7, 8]
+  }
+}
+```
+
+在上述频点保存远场数据，并为 Theta-Phi 无限远场球设置完整的角度采样。将 `realized_gain_sphere` 换成设计中的球名；只有一个球时可省略。正常提交后，守卫从对应解和球读取绝对 `dB(RealizedGainTotal)`，在 `runs/<run_id>/artifacts/farfield/` 输出 `realized_gain_grid.csv` 和 `realized_gain_grid.csv.meta.json`。元数据绑定运行 ID、解名、球名、坐标系、单位和 CSV 的 SHA-256。可以直接用 Aster 的 `load_coverage_snapshots` 读取。导出可能缺少场的频点、存在多个设计变体或网格不完整时，守卫会报告导出失败。常规任务可以使用默认关闭的网格选项，继续取得普通增益切面。
+
 ## 1. 目录布局（一个 campaign 一个目录）
 
 ```

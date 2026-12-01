@@ -50,7 +50,8 @@ class Adapter(Protocol):
 
     def export_farfield(self, output_dir: Path, cuts: list[str],
                         frequencies: list[float] | None = None,
-                        include_directivity: bool = False) -> dict[str, Any]: ...
+                        include_directivity: bool = False, realized_gain_run_id: str | None = None,
+                        realized_gain_sphere: str | None = None) -> dict[str, Any]: ...
 
     def export_convergence(self, path: Path) -> dict[str, Any]: ...
 
@@ -61,15 +62,16 @@ class Adapter(Protocol):
 def named_metrics(result: dict[str, Any], spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Map evaluator output (keyed by metric kind) onto spec metric ids."""
     metrics = result.get("metrics") or {}
+    scoped = result.get("metrics_by_id", {})
     named: dict[str, dict[str, Any]] = {}
     for metric in spec.get("metrics", []):
         kind = metric["kind"]
-        payload = metrics.get(kind)
+        payload = scoped.get(metric["id"], metrics.get(kind))
         if not isinstance(payload, dict):
             continue
         entry = dict(payload)
         entry["unit"] = metric.get("unit")
-        if kind == "s11":
+        if kind == "s11" and "value" not in entry:
             entry["value"] = payload.get("worst_db")
         named[metric["id"]] = entry
     return named
@@ -342,12 +344,27 @@ class CampaignRunner:
                 # and integrated instead; the gain cuts stay for the usual metrics
                 farfield_extra["include_directivity"] = True
                 export_cuts = export_cuts + ["sphere_grid"]
+            evaluation = self.spec.get("evaluation") or {}
+            export_frequencies = self.frequencies
+            if evaluation.get("include_realized_gain_grid"):
+                from .spec import resolve_frequencies
+
+                export_frequencies = self.frequencies or resolve_frequencies(
+                    self.spec, [self.frequency_ghz] if self.frequency_ghz is not None else None)
+                farfield_extra["realized_gain_run_id"] = self.run_id
+                if evaluation.get("realized_gain_sphere"):
+                    farfield_extra["realized_gain_sphere"] = evaluation["realized_gain_sphere"]
             far = _export_with_retry(
                 self.adapter.export_farfield,
-                self.artifact_dir / "farfield", export_cuts, frequencies=self.frequencies,
+                self.artifact_dir / "farfield", export_cuts, frequencies=export_frequencies,
                 **farfield_extra,
                 on_retry=getattr(self.adapter, "reset_connection", None),
             )
+            if evaluation.get("include_realized_gain_grid"):
+                grid = far.get("realized_gain_grid") or {}
+                if grid.get("run_id") != self.run_id or not grid.get("path") or not grid.get("metadata_path"):
+                    raise GuardError("missing realized-gain export receipt for this run")
+                artifacts["realized_gain_grid"] = grid
             # the discrete sweep can still be solving when the export arrives, and a short
             # touchstone then looks like a one-point band. Retry with a wait before treating it
             # as an export failure: several real runs failed only because the file was early.

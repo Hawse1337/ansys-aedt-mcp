@@ -102,7 +102,7 @@ def read_curve_csv(
 
 
 def s11_band(freqs: np.ndarray, s11_db: np.ndarray, band: tuple[float, float],
-             limit_db: float = -10.0) -> dict[str, Any]:
+             limit_db: float = -10.0, operator: str = "<=") -> dict[str, Any]:
     """Worst value and contiguous in-band span for S11 (GHz)."""
     low, high = band
     mask = (freqs >= low - 1e-9) & (freqs <= high + 1e-9)
@@ -110,8 +110,19 @@ def s11_band(freqs: np.ndarray, s11_db: np.ndarray, band: tuple[float, float],
     values = s11_db[mask]
     if freq.size == 0:
         raise ArtifactError(f"no samples inside {low}-{high} GHz")
+    if not np.all(np.isfinite(values)):
+        raise ArtifactError(f"nonfinite S11 in {low}-{high} GHz")
     worst_index = int(np.argmax(values))
-    ok = values <= limit_db
+    if operator == "<=":
+        limiting_index = worst_index
+        ok = values <= limit_db
+    elif operator == ">=":
+        limiting_index = int(np.argmin(values))
+        ok = values >= limit_db
+    else:
+        errors = np.abs(values - limit_db)
+        limiting_index = int(np.argmax(errors))
+        ok = errors < 1e-9
     span_low = span_high = None
     best_span = 0.0
     start = None
@@ -127,6 +138,8 @@ def s11_band(freqs: np.ndarray, s11_db: np.ndarray, band: tuple[float, float],
                     span_low, span_high = float(freq[start]), float(freq[end - 1])
             start = None
     return {
+        "value": float(values[limiting_index]),
+        "limiting_frequency_ghz": float(freq[limiting_index]),
         "worst_db": float(values[worst_index]),
         "worst_freq_ghz": float(freq[worst_index]),
         "samples": int(freq.size),
@@ -311,13 +324,39 @@ def s11_bandwidth(freqs_ghz, s11_db, target_db: float, band: tuple[float, float]
     }
 
 
-def _constraint_value(kind: str, metrics: dict[str, Any], freq_key: str) -> float | None:
-    """Per-frequency value of one metric kind, for the effective-bandwidth pass test."""
-    if kind == "s11":
-        return metrics.get("s11_freq", {}).get(freq_key)
-    payload = metrics.get(kind) or {}
-    per_frequency = payload.get("per_frequency") or {}
-    return per_frequency.get(freq_key)
+def _judge_metrics(result, spec, freqs, s11_db):
+    """Keep kind summaries for reports and a separate scoped payload for every metric ID."""
+    by_id = result["metrics_by_id"] = {}
+    for metric in spec.get("metrics", []):
+        kind, mid = metric["kind"], metric["id"]
+        target = float(metric["target"])
+        band = metric.get("band_ghz") or spec["frequency_ghz"]
+        if kind == "s11":
+            try:
+                payload = s11_band(freqs, s11_db, tuple(band), target, metric["operator"])
+            except ArtifactError as exc:
+                payload = {"value": None, "samples": 0, "reason": str(exc)}
+            payload["band_ghz"] = list(band)
+        elif kind == "s11_bandwidth":
+            # An overlapping sub-band limit cannot set the cutoff for the whole bandwidth.
+            limits = []
+            for other in spec["metrics"]:
+                low, high = other.get("band_ghz") or spec["frequency_ghz"]
+                if other["kind"] == "s11" and other["operator"] == "<=" and low <= band[0] and band[1] <= high:
+                    limits.append(float(other["target"]))
+            threshold = metric.get("threshold_db", min(limits) if limits else -10.0)
+            payload = s11_bandwidth(freqs, s11_db, float(threshold), tuple(band))
+            result["metrics"].setdefault(kind, payload)
+        else:
+            payload = result["metrics"].get(kind, {})
+        by_id[mid] = payload
+        value = payload.get("value")
+        passed = value is not None and math.isfinite(value) and _compare(value, metric["operator"], target)
+        result["hard"][mid] = passed
+        if not passed and metric.get("hard", True):
+            result["unmet"].append(mid)
+    result["feasible"] = result["invalid"] is None and not result["unmet"]
+    return result
 
 
 def evaluate_frequencies(artifacts: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
@@ -418,8 +457,12 @@ def evaluate_frequencies(artifacts: dict[str, Any], spec: dict[str, Any]) -> dic
             ok = True
             for metric in spec.get("metrics", []):
                 kind = metric["kind"]
-                if not metric.get("hard", True) or kind == "effective_bandwidth":
+                if not metric.get("hard", True) or kind in {"effective_bandwidth", "s11_bandwidth"}:
                     continue
+                if kind == "s11" and metric.get("band_ghz"):
+                    low, high = metric["band_ghz"]
+                    if freq < low - 1e-9 or freq > high + 1e-9:
+                        continue
                 if kind == "s11":
                     value = float(np.interp(freq, freqs, s11_db))
                 elif kind == "beam_theta":
@@ -434,20 +477,6 @@ def evaluate_frequencies(artifacts: dict[str, Any], spec: dict[str, Any]) -> dic
                     break
             per_freq_pass.append((freq, ok))
         result["metrics"]["effective_bandwidth"] = effective_bandwidth(per_freq_pass)
-
-    # --- S11-only bandwidth (no far fields needed at every frequency) ---
-    s11_bw_metric = next(
-        (m for m in spec.get("metrics", []) if m.get("kind") == "s11_bandwidth"), None
-    )
-    if s11_bw_metric is not None:
-        s11_limit = next(
-            (float(m["target"]) for m in spec.get("metrics", [])
-             if m.get("kind") == "s11" and "target" in m),
-            float(s11_bw_metric.get("threshold_db", -10.0)),
-        )
-        result["metrics"]["s11_bandwidth"] = s11_bandwidth(
-            freqs, s11_db, s11_limit, band
-        )
 
     gains = [v["realized_gain_h"] for v in per_frequency.values()]
     thetas = [v["peak_theta"] for v in per_frequency.values()]
@@ -507,25 +536,7 @@ def evaluate_frequencies(artifacts: dict[str, Any], spec: dict[str, Any]) -> dic
             "per_frequency": {k: v["sll"] for k, v in per_frequency.items() if not math.isnan(v["sll"])},
         }
 
-    for metric in spec.get("metrics", []):
-        kind = metric["kind"]
-        if kind not in result["metrics"]:
-            continue
-        if kind == "s11":
-            value = result["metrics"]["s11"]["worst_db"]
-        else:
-            value = result["metrics"][kind]["value"]
-            if kind == "sll" and math.isnan(value):
-                result["hard"][metric["id"]] = False
-                if metric.get("hard", True):
-                    result["unmet"].append(metric["id"])
-                continue
-        passed = _compare(float(value), metric["operator"], float(metric["target"]))
-        result["hard"][metric["id"]] = passed
-        if not passed and metric.get("hard", True):
-            result["unmet"].append(metric["id"])
-    result["feasible"] = not result["unmet"]
-    return result
+    return _judge_metrics(result, spec, freqs, s11_db)
 
 
 def evaluate(artifacts: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
@@ -583,23 +594,4 @@ def evaluate(artifacts: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         result["feasible"] = False
         return result
 
-    for metric in spec.get("metrics", []):
-        kind = metric["kind"]
-        if kind not in result["metrics"]:
-            continue
-        if kind == "s11":
-            value = result["metrics"]["s11"]["worst_db"]
-        else:
-            value = result["metrics"][kind]["value"]
-            if kind == "sll" and math.isnan(value):
-                result["unmet"].append({"id": metric["id"], "reason": "sll not computable"})
-                if metric.get("hard", True):
-                    result["hard"][metric["id"]] = False
-                continue
-        passed = _compare(float(value), metric["operator"], float(metric["target"]))
-        result["hard"][metric["id"]] = passed
-        if not passed and metric.get("hard", True):
-            result["unmet"].append(metric["id"])
-
-    result["feasible"] = (result["invalid"] is None) and not result["unmet"]
-    return result
+    return _judge_metrics(result, spec, freqs, s11_db)

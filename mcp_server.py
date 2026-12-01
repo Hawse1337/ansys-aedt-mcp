@@ -2249,7 +2249,17 @@ def submit_guarded_run(
         num_gpus=num_gpus,
         cpu_count=os.cpu_count(),
     )
+    # Preserve ordinary legacy cache hits. Requests whose semantics changed
+    # require receipts evaluated under the scoped contract.
+    scoped_contract = {}
+    if (spec["evaluation"].get("include_realized_gain_grid") or
+            any(m["kind"] == "s11_bandwidth" or (m["kind"] == "s11" and (
+                m["operator"] != "<=" or (m.get("band_ghz") or spec["frequency_ghz"]) != spec["frequency_ghz"]))
+                for m in spec["metrics"])):
+        scoped_contract = {"evaluation_revision": 2, "metrics": spec["metrics"],
+                           "evaluation": spec["evaluation"], "band": spec["frequency_ghz"]}
     cache_key = _cache_key(
+        **scoped_contract,
         project=project_name,
         design=design_name,
         setup=setup_name,
@@ -2277,6 +2287,9 @@ def submit_guarded_run(
             "spec_version": spec["version"],
             "metrics": {
                 name: row.get("value") for name, row in (cached.get("metrics") or {}).items()
+            },
+            "metric_checks": {
+                name: row.get("passed") for name, row in (cached.get("metrics") or {}).items()
             },
             "artifact_dir": cached.get("artifact_dir"),
             "note": "identical parameters and spec version already completed; no solve started",

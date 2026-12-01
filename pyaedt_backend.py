@@ -1182,11 +1182,20 @@ class PyAedtBackend:
                 "setup %s may lack radiated-field data (infinite sphere must exist at solve time)"
                 % (empty, setup_name)
             )
+        coverage = {}
+        if arguments.get("realized_gain_run_id") is not None:
+            from aedt_guard.coverage_export import export_realized_gain_grid
+
+            solution = f"{setup_name} : {sweep_name or 'LastAdaptive'}"
+            coverage["realized_gain_grid"] = export_realized_gain_grid(
+                app, solution, frequencies, out_dir,
+                arguments["realized_gain_run_id"], arguments.get("realized_gain_sphere"))
         return {
             "target": _target_dict(target),
             "setup_name": setup_name,
             "output_dir": out_dir,
             "cuts": results,
+            **coverage,
             "frequencies_ghz": [f for f in frequencies if f is not None] or None,
             "non_empty": True,
             "note": "Non-empty CSV proves the report has rows, not that the far field "

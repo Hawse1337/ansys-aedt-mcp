@@ -296,7 +296,29 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(second["cached"])
         self.assertEqual(second["run_id"], first["run_id"])
         self.assertIn("gain_h", second["metrics"])
+        self.assertEqual(second["metric_checks"]["gain_h"], status["metrics"]["gain_h"]["passed"])
         self.assertEqual(len(self.calls), before)  # no new worker calls
+
+    def test_pre_upgrade_completion_cannot_supply_scoped_s11_values(self):
+        metrics = _metrics()
+        metrics[0]["band_ghz"] = [24, 26]
+        mcp_server.spec_create(self.campaign, "lens", "metal_lens", [24, 30], metrics)
+        old_key = mcp_server._cache_key(
+            project="lens", design="Lens", setup="Setup1", spec_version=1, params={},
+            cuts=["theta_phi0", "phi_theta90"], frequency_ghz=28.0, frequencies_ghz=[24., 27., 30.],
+            sweep_name=None, farfield_setup_name=None, extra_setups=None)
+        with Store(Path(self.campaign) / "campaign.sqlite") as store:
+            store.add_run("legacy", "lens", 1, {}, status="COMPLETED", cache_key=old_key)
+        with mock.patch.object(mcp_server.worker_client, "execute", side_effect=self._fake_execute):
+            new = mcp_server.submit_guarded_run(self.campaign, "lens", "Lens", "Setup1", pid=1,
+                                                frequency_ghz=28., poll_interval_s=0.01, timeout_s=5.)
+            self.assertNotEqual(new["run_id"], "legacy")
+            self.assertEqual(self._wait_terminal(new["run_id"])["status"], "COMPLETED")
+            repeated = mcp_server.submit_guarded_run(self.campaign, "lens", "Lens", "Setup1", pid=1,
+                                                     frequency_ghz=28., poll_interval_s=0.01, timeout_s=5.)
+            self.assertTrue(repeated["cached"])
+            self.assertEqual(repeated["run_id"], new["run_id"])
+            self.assertTrue(repeated["metric_checks"]["s11"])
 
     def test_changed_params_miss_cache(self):
         with mock.patch.object(mcp_server.worker_client, "execute", side_effect=self._fake_execute):
