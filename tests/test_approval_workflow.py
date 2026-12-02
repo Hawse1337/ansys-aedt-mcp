@@ -316,3 +316,145 @@ def test_approve_candidate_from_long_local_path(tmp_path, monkeypatch):
     request, _ = contract.build_request("demo", str(candidate), "long source path")
     result = approval_apply.apply_request(request, allowlist_path=allowlist, approved_dir=tmp_path/"approved")
     assert result["sha256"] == sha256_file(candidate)
+
+
+def test_reject_then_delete_history_preserves_terminal_wait_and_quota(tmp_path, monkeypatch):
+    import asyncio
+    from mcp_server import wait_for_builder_approval
+
+    current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
+    allowlist = _allowlist(tmp_path, current, monkeypatch)
+    original = allowlist.read_bytes()
+    candidate = _candidate(tmp_path, "change.py", current.read_text() + "# change\n")
+    reason = "第一行\n" + "很长的申请原因。" * 100
+    row, pending = contract.build_request("demo", str(candidate), reason)
+    request_id = row["request_id"]
+    assert approval_inbox.status_label(approval_inbox.list_history()[0]) == "未审批"
+    with pytest.raises(ValueError, match="待审批"):
+        approval_inbox.delete_history(request_id)
+    approval_inbox.decide_request(request_id, "denied", decided_by="operator", note="请重新核对")
+    denied, = approval_inbox.list_history()
+    assert approval_inbox.status_label(denied) == "驳回"
+    assert denied["reason"] == reason
+    assert denied["decision_note"] == "请重新核对"
+    assert json.loads(candidate.with_suffix(".approval-request.json").read_text(encoding="utf-8"))["status"] == "denied"
+    # Simulate a stale pending copy left by an interrupted process.
+    pending.write_text(json.dumps(row), encoding="utf-8")
+    assert not approval_inbox.list_pending()
+    with pytest.raises(approval_apply.ApprovalApplyError, match="pending"):
+        approval_apply.apply_request(row, allowlist_path=allowlist, approved_dir=tmp_path / "approved")
+    archive = Path(denied["request_path"])
+    decision_mtime = archive.stat().st_mtime_ns
+    approval_inbox.delete_history(request_id)
+    approval_inbox.delete_history(request_id)
+    assert archive.stat().st_mtime_ns == decision_mtime
+    assert approval_inbox.list_history() == []
+    assert contract.recent_request_count("demo") == 1
+    waited = asyncio.run(wait_for_builder_approval(request_id, timeout_s=1))
+    assert waited["terminal"] and waited["status"] == "denied"
+    assert "reason" not in waited["request"]
+    assert allowlist.read_bytes() == original
+    assert not pending.exists()
+    assert candidate.is_file()
+
+
+@pytest.mark.parametrize("auto", [False, True])
+@pytest.mark.parametrize("reconcile", ["gui", "guard"])
+def test_history_recovers_original_approval_mode_after_interruption(tmp_path, monkeypatch, auto, reconcile):
+    current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
+    allowlist = _allowlist(tmp_path, current, monkeypatch)
+    candidate = _candidate(tmp_path, "next.py", current.read_text() + "# next\n")
+    row, _ = contract.build_request("demo", str(candidate), "review")
+    def fail(*_args):
+        raise OSError("archive unavailable")
+    monkeypatch.setattr(approval_apply, "_atomic_json", fail)
+    with pytest.raises(OSError, match="archive unavailable"):
+        approval_apply.apply_request(row, allowlist_path=allowlist, approved_dir=tmp_path / "approved",
+                                     auto_approved=auto, decided_by="operator")
+    if reconcile == "gui":
+        approval_inbox.reconcile_requests(allowlist)
+    else:
+        contract.reconcile_requests()
+    result, = approval_inbox.list_history()
+    assert approval_inbox.status_label(result) == ("自动通过" if auto else "手动通过")
+    approval_inbox.delete_history(result["request_id"])
+    assert approval_inbox.list_history() == []
+    assert approval_apply.load_allowlist(allowlist)["builders"]["demo"]["sha256"] == row["candidate_sha256"]
+
+
+def test_manual_file_approval_is_persistent_and_deletable(tmp_path, monkeypatch):
+    current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
+    allowlist = _allowlist(tmp_path, current, monkeypatch)
+    original = approval_apply.load_allowlist(allowlist)["builders"]["demo"]
+    updated = {**original, "approval": {"reason": "手动选择的文件", "approved_by": "operator",
+                                        "candidate": str(current)}}
+    with monkeypatch.context() as patch:
+        def fail(*_args):
+            raise OSError("archive unavailable")
+        patch.setattr(approval_inbox, "_atomic_json", fail)
+        with pytest.raises(OSError, match="archive unavailable"):
+            approval_apply.commit_manual_entry(allowlist, "demo", original, updated)
+    approval_inbox.reconcile_requests(allowlist)
+    row, = approval_inbox.list_history()
+    assert approval_inbox.status_label(row) == "手动通过"
+    assert row["reason"] == updated["approval"]["reason"]
+    approval_inbox.delete_history(row["request_id"])
+    approval_inbox.reconcile_requests(allowlist)
+    assert approval_inbox.list_history() == []
+
+
+def test_legacy_tombstone_preserved_and_path_validation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AEDT_APPROVAL_REQUESTS_DIR", str(tmp_path / "requests"))
+    pending = approval_inbox.pending_dir()
+    pending.mkdir(parents=True)
+    old = {"request_id": "old-id", "status": "superseded", "superseded_by": "new-id"}
+    (pending / "old-id.json").write_text(json.dumps(old), encoding="utf-8")
+    approval_inbox.reconcile_requests()
+    row, = approval_inbox.list_history()
+    assert approval_inbox.status_label(row) == "未审批"
+    assert row["superseded_by"] == "new-id"
+    with pytest.raises(ValueError, match="编号"):
+        approval_inbox.delete_history("../private")
+    with pytest.raises(ValueError, match="编号"):
+        approval_inbox.decide_request("../private", "denied")
+
+
+def test_already_matching_request_retains_operator_reason(tmp_path, monkeypatch):
+    current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
+    _allowlist(tmp_path, current, monkeypatch)
+    row, _ = contract.build_request("demo", str(current), "复用已批准尺寸", platform="Codex")
+    assert row["reason"] == "复用已批准尺寸" and row["platform"] == "Codex"
+    assert approval_inbox.status_label(row) == "已通过（白名单已匹配）"
+
+
+def test_auto_approval_racing_operator_rejection_has_one_result(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
+    allowlist = _allowlist(tmp_path, current, monkeypatch)
+    candidate = _candidate(tmp_path, "next.py", current.read_text() + "# adjustment\n")
+    row, _ = contract.build_request("demo", str(candidate), "revision")
+    start = Barrier(2)
+    def reject():
+        start.wait(timeout=5)
+        try:
+            approval_inbox.decide_request(row["request_id"], "denied", allowlist_path=allowlist)
+        except ValueError as exc:
+            assert "已被处理" in str(exc)
+    def automatic():
+        start.wait(timeout=5)
+        return auto_approval.auto_approve_pending(allowlist_path=allowlist, approved_dir=tmp_path / "approved")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        rejected = executor.submit(reject)
+        automated = executor.submit(automatic)
+        rejected.result(timeout=20)
+        report = automated.result(timeout=20)
+    terminal, = approval_inbox.list_history()
+    assert not approval_inbox.list_pending()
+    winner = terminal["status"]
+    assert winner in ("approved", "denied")
+    assert bool(report["approved"]) == (winner == "approved")
+    assert approval_apply.load_allowlist(allowlist)["builders"]["demo"]["sha256"] == (
+        row["candidate_sha256"] if winner == "approved" else row["old_approved_sha256"]
+    )

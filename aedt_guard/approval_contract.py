@@ -21,6 +21,7 @@ from .approval_policy import PreflightFailure, preflight_candidate
 from .builders import load_allowlist
 from .managed import state_dir
 from guard_file_lock import inbox_transaction
+from guard_approval_records import TERMINAL_STATUSES, reconciled_decision, valid_request_id
 
 CONTRACT_VERSION = 2
 REQUEST_TYPES = {"builder_change", "schema_only", "new_builder"}
@@ -186,6 +187,12 @@ def _already_applied_record(
     candidate: Path,
     candidate_sha: str,
     entry: dict[str, Any],
+    *,
+    reason: str,
+    request_type: str,
+    platform: str,
+    session_id: str,
+    session_title: str,
 ) -> tuple[dict[str, Any], Path]:
     request_id = uuid.uuid4().hex
     record: dict[str, Any] = {
@@ -194,12 +201,15 @@ def _already_applied_record(
         "status": "approved",
         "already_approved": True,
         "builder_id": builder_id,
-        "request_type": "builder_change",
+        "request_type": request_type,
         "candidate": str(candidate),
         "candidate_sha256": candidate_sha,
         "old_approved_sha256": str(entry["sha256"]).lower(),
         "approved_sha256": str(entry["sha256"]).lower(),
-        "reason": "allowlist already matches this candidate; no approval was needed",
+        "reason": reason.strip(),
+        "platform": platform,
+        "session_id": session_id,
+        "session_title": session_title,
         "requested_at": _now(),
         "decided_at": _now(),
         "decided_by": "auto-reconcile",
@@ -225,14 +235,26 @@ def _reconcile() -> dict[str, list[str]]:
       schema additions is archived as ``approved`` (already applied).
     """
     result = {"superseded": [], "already_applied": []}
-    # Older versions left superseded tombstones in pending/; retire them.
+    # A crash can leave both files. A completed decision always wins.
     try:
         for path in pending_dir().glob("*.json"):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if isinstance(data, dict) and data.get("status") == "superseded":
+            if not isinstance(data, dict) or data.get("request_id") != path.stem or not valid_request_id(path.stem):
+                continue
+            archived = archive_dir() / path.name
+            if archived.is_file():
+                try:
+                    receipt = json.loads(archived.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                if (isinstance(receipt, dict) and receipt.get("request_id") == path.stem
+                        and receipt.get("status") in TERMINAL_STATUSES):
+                    path.unlink(missing_ok=True)
+            elif data.get("status") == "superseded":
+                _atomic_json(archived, data)
                 path.unlink(missing_ok=True)
     except OSError:
         pass
@@ -298,16 +320,15 @@ def _reconcile() -> dict[str, list[str]]:
             and ((not pending.get("new_params") and not pending.get("new_enum_values"))
                  or (entry.get("approval") or {}).get("request_id") == request_id)
         ):
-            _archive(pending, "approved", decided_by="auto-reconcile",
-                     decision_note="allowlist already matches candidate")
+            decision = reconciled_decision(entry, request_id)
+            _archive(pending, "approved", **decision)
             try:
                 Path(str(pending["request_path"])).unlink(missing_ok=True)
             except OSError:
                 pass
             _write_sidecar(str(pending.get("candidate") or ""), {
                 **pending, "status": "approved",
-                "decided_by": "auto-reconcile",
-                "decision_note": "allowlist already matches candidate",
+                **decision,
             })
             result["already_applied"].append(request_id)
     return result
@@ -480,7 +501,9 @@ def build_request(
         and not preflight_request["new_params"]
         and not preflight_request["new_enum_values"]
     ):
-        return _already_applied_record(builder_id, candidate, candidate_sha, entry)
+        return _already_applied_record(builder_id, candidate, candidate_sha, entry, reason=reason,
+                                     request_type=request_type, platform=platform,
+                                     session_id=session_id, session_title=session_title)
     _enforce_budget(builder_id, entry or {})
     churn = approval_churn(builder_id, entry or {})
     # Include the request being created in the operator-facing count.
@@ -535,22 +558,30 @@ def list_requests(status: str = "pending") -> list[dict[str, Any]]:
     root = pending_dir() if status == "pending" else archive_dir()
     if not root.is_dir():
         return []
-    result: list[dict[str, Any]] = []
-    for path in sorted(root.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    rows = []
+    for path in root.glob("*.json"):
         try:
+            modified = path.stat().st_mtime
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict) and data.get("status") == status:
+        if (isinstance(data, dict) and data.get("status") == status and valid_request_id(path.stem)
+                and data.get("request_id") == path.stem
+                and (status != "pending" or not (archive_dir() / path.name).is_file())):
             data["request_path"] = str(path)
-            result.append(data)
-    return result
+            rows.append((modified, data))
+    return [data for _, data in sorted(rows, key=lambda item: item[0], reverse=True)]
 
 
+@inbox_transaction(requests_root)
 def get_request(request_id: str) -> tuple[dict[str, Any], Path] | None:
-    if not isinstance(request_id, str) or not request_id.strip():
+    return _get_request(request_id)
+
+
+def _get_request(request_id: str) -> tuple[dict[str, Any], Path] | None:
+    if not valid_request_id(request_id):
         return None
-    for directory in (pending_dir(), archive_dir()):
+    for directory in (archive_dir(), pending_dir()):
         path = directory / (request_id + ".json")
         if not path.is_file():
             continue
@@ -558,7 +589,7 @@ def get_request(request_id: str) -> tuple[dict[str, Any], Path] | None:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict):
+        if isinstance(data, dict) and data.get("request_id") == request_id:
             return data, path
     return None
 
@@ -573,7 +604,7 @@ def decide_request(
 ) -> dict[str, Any]:
     if status not in {"approved", "denied", "expired", "cancelled"}:
         raise ApprovalRequestError("invalid decision status: %s" % status)
-    found = get_request(request_id)
+    found = _get_request(request_id)
     if found is None:
         raise ApprovalRequestError("request not found: %s" % request_id)
     data, path = found

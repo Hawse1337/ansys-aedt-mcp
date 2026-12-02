@@ -1,6 +1,6 @@
 [project]
 name = "ansys-aedt-mcp"
-version = "1.7.1"
+version = "1.8.0"
 description = "PyAEDT-backed MCP server for Ansys Electronics Desktop"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,6 +19,7 @@ pythonpath = ["."]
 packages = ["aedt_guard"]
 py-modules = [
     "guard_file_lock",
+    "guard_approval_records",
     "aedt_target",
     "aedt_installation",
     "aedt_guidelines",

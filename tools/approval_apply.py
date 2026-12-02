@@ -16,11 +16,16 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from approval_inbox import archive_dir, file_lock, inbox_transaction, pending_dir, requests_root
+from approval_inbox import (
+    archive_dir, file_lock, inbox_transaction, pending_dir, recover_manual_history,
+    requests_root, update_decision_sidecar,
+)
+from guard_approval_records import valid_request_id
 from builder_schema import apply_suggestions, detect_candidate_schema, validate_schema
 
 
@@ -154,11 +159,32 @@ def commit_entry(allowlist_path, builder_id, previous, updated):
         data = load_allowlist(path)
         if data["builders"].get(builder_id) != previous:
             raise ApprovalApplyError("builder entry changed since review; refresh before approving")
+        if previous:
+            recover_manual_history(previous)
         if path.is_file():
             backup = path.with_name(path.name + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
             shutil.copy2(path, backup)
         data["builders"][builder_id] = updated
         save_allowlist(path, data)
+
+
+@inbox_transaction(requests_root)
+def commit_manual_entry(allowlist_path, builder_id, expected_entry, updated_entry):
+    """Record a direct operator approval, including candidates selected without an inbox request."""
+    record = dict(updated_entry.get("approval") or {})
+    record.update({
+        "request_id": uuid.uuid4().hex,
+        "builder_id": builder_id,
+        "status": "approved",
+        "request_type": "builder_change",
+        "history_source": "manual-gui",
+        "auto_approved": False,
+        "decided_by": record.get("approved_by") or "",
+        "decided_at": _now(),
+    })
+    updated = {**updated_entry, "approval": record}
+    commit_entry(allowlist_path, builder_id, expected_entry, updated)
+    recover_manual_history(updated)
 
 
 def stage_script(candidate, approved_dir, builder_id, expected):
@@ -200,8 +226,10 @@ def apply_request(
     request_id = str(request.get("request_id") or "")
     builder_id = str(request.get("builder_id") or "")
     candidate = Path(str(request.get("candidate") or "")).expanduser()
-    if not request_id or not builder_id or not candidate.is_file():
+    if not valid_request_id(request_id) or not builder_id or not candidate.is_file():
         raise ApprovalApplyError("request has no valid candidate/builder")
+    if (archive_dir() / (request_id + ".json")).is_file():
+        raise ApprovalApplyError("request is no longer pending; refresh the inbox")
     path = pending_dir() / (request_id + ".json")
     try:
         pending = json.loads(path.read_text(encoding="utf-8"))
@@ -274,6 +302,7 @@ def apply_request(
             "auto_approved": bool(auto_approved),
         })
         _atomic_json(archive_dir() / (request_id + ".json"), archived)
+        update_decision_sidecar(archived)
         try:
             (pending_dir() / (request_id + ".json")).unlink(missing_ok=True)
         except OSError:
@@ -339,6 +368,7 @@ def apply_request(
         }
     )
     _atomic_json(archive_dir() / (request_id + ".json"), archived)
+    update_decision_sidecar(archived)
     try:
         (pending_dir() / (request_id + ".json")).unlink(missing_ok=True)
     except OSError:

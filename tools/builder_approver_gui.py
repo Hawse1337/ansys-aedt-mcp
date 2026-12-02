@@ -24,74 +24,25 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from approval_inbox import decide_request, delete_history, list_history
 from approval_inbox import list_pending as list_pending_requests
 from approval_inbox import pending_dir as approval_pending_dir
 from approval_inbox import reconcile_requests as reconcile_approval_requests
-from approval_apply import apply_request, commit_entry, merge_schema, stage_script
+from approval_apply import apply_request, commit_entry, commit_manual_entry, merge_schema, stage_script
 from approval_watch import ApprovalWatcher
+from approver_version import VERSION
+from approver_profile import DEFAULT_GUARD as GUARD_DIR, desktop_paths
+from approval_workspace import BG, CARD, FONT, LINE, MUTED, NAVY, TEAL, TEXT, RequestPane, apply_modern_style
 from auto_approval import auto_approve_pending
 from builder_schema import detect_candidate_schema, detect_suggestions
 from notify import windows_toast
 from optimization_view import gate_for_campaign, is_optimizer_run, read_recent
 from schema_editor import SchemaEditorDialog
 
-GUARD_DIR = Path(r"C:\ProgramData\ansys-aedt-mcp")
-DEFAULT_ALLOWLIST = GUARD_DIR / "builders.local.json"
-DEFAULT_APPROVED_DIR = GUARD_DIR / "approved"
-
-BG = "#F1F5F9"
-CARD = "#FFFFFF"
-NAVY = "#0B1220"
-NAVY_SOFT = "#111C33"
-TEAL = "#0F766E"
-TEAL_HOVER = "#115E59"
-ACCENT = "#F59E0B"
-TEXT = "#0F172A"
-MUTED = "#64748B"
-BORDER = "#E2E8F0"
-
 
 def asset_path(name: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return base / "assets" / name
-
-
-def apply_modern_style(root: tk.Tk) -> None:
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except Exception:  # noqa: BLE001
-        pass
-    style.configure(".", font=("Segoe UI", 10))
-    style.configure("TFrame", background=CARD)
-    style.configure("Bg.TFrame", background=BG)
-    style.configure("TLabel", background=CARD, foreground=TEXT)
-    style.configure("Muted.TLabel", background=CARD, foreground=MUTED)
-    style.configure("Header.TLabel", background=NAVY, foreground="#F8FAFC",
-                    font=("Segoe UI Semibold", 20))
-    style.configure("HeaderSub.TLabel", background=NAVY, foreground="#94A3B8",
-                    font=("Segoe UI", 10))
-    style.configure("Badge.TLabel", background="#132B3A", foreground="#5EEAD4",
-                    font=("Segoe UI Semibold", 9), padding=(10, 5))
-    style.configure("TLabelframe", background=CARD, bordercolor=BORDER,
-                    relief="solid", borderwidth=1, padding=12)
-    style.configure("TLabelframe.Label", background=CARD, foreground=MUTED,
-                    font=("Segoe UI Semibold", 9))
-    style.configure("TButton", background="#E2E8F0", foreground=TEXT,
-                    borderwidth=0, padding=(12, 7), font=("Segoe UI Semibold", 9))
-    style.map("TButton", background=[("active", "#CBD5E1"), ("disabled", "#EDF2F7")])
-    style.configure("Accent.TButton", background=TEAL, foreground="#FFFFFF",
-                    borderwidth=0, padding=(15, 8), font=("Segoe UI Semibold", 10))
-    style.map("Accent.TButton", background=[("active", TEAL_HOVER), ("disabled", "#94A3B8")])
-    style.configure("Secondary.TButton", background="#EEF2F7", foreground=TEXT,
-                    borderwidth=0, padding=(12, 7), font=("Segoe UI Semibold", 9))
-    style.map("Secondary.TButton", background=[("active", "#DDE5EE")])
-    style.configure("TEntry", fieldbackground="#FFFFFF", bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, padding=6)
-    style.configure("TCombobox", fieldbackground="#FFFFFF", padding=4)
-    style.configure("TCheckbutton", background=CARD, foreground=TEXT)
-    style.map("TCheckbutton", background=[("active", CARD)])
-
 
 
 def ui_config_path() -> Path:
@@ -209,139 +160,30 @@ class ApproverApp:
         self.pending_requests: list[dict] = []
         self._active_request: dict | None = None
         self._pending_refresh_after = None
-        self._pending_dialog = None
-        self._pending_refresh_cb = None
         self.optimization_rows: list[dict] = []
         self.watcher: ApprovalWatcher | None = None
+        self._reviewed_request_id: str | None = None
 
-        root.title("AEDT Builder Approver")
-        root.geometry("1180x820")
-        root.minsize(980, 700)
+        root.title(f"AEDT Builder 审批中心 · {VERSION}")
+        width = min(1240, max(640, root.winfo_screenwidth() - 65))
+        height = min(840, max(480, root.winfo_screenheight() - 110))
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, 740), min(height, 500))
         root.configure(bg=BG)
         apply_modern_style(root)
         self._build_header(root)
-
-        top = ttk.Frame(root, padding=8)
-        top.pack(fill="x")
-        ttk.Label(top, text="Allowlist:").pack(side="left")
-        self.allowlist_var = tk.StringVar(value=str(allowlist_path))
-        ttk.Entry(top, textvariable=self.allowlist_var).pack(side="left", fill="x", expand=True, padx=6)
-        ttk.Button(top, text="浏览...", command=self.browse_allowlist).pack(side="left")
-        ttk.Button(top, text="刷新", command=self.refresh).pack(side="left", padx=4)
-        ttk.Button(top, text="打开目录", command=self.open_allowlist_dir).pack(side="left")
-
-        row = ttk.Frame(root, padding=(8, 0))
-        row.pack(fill="x")
-        ttk.Label(row, text="Builder:").pack(side="left")
-        self.builder_var = tk.StringVar()
-        self.builder_combo = ttk.Combobox(row, textvariable=self.builder_var, width=32, state="readonly")
-        self.builder_combo.pack(side="left", padx=6)
-        self.builder_combo.bind("<<ComboboxSelected>>", lambda _event: self.on_select())
-        ttk.Button(row, text="检查状态", command=self.check_current, style="Secondary.TButton").pack(side="left", padx=4)
-
-        status = ttk.LabelFrame(root, text="当前批准状态", padding=8)
-        status.pack(fill="x", padx=8, pady=6)
-        self.status_var = tk.StringVar(value="（未加载）")
-        self.status_label = ttk.Label(status, textvariable=self.status_var, foreground="#555")
-        self.status_label.pack(anchor="w")
-        self.detail = tk.Text(
-            status, height=4, wrap="word", state="disabled", bg="#FFFFFF",
-            fg=TEXT, relief="flat", font=("Consolas", 9), padx=10, pady=8,
-        )
-        self.detail.pack(fill="x", pady=(6, 0))
-        self.optimization_var = tk.StringVar(value="最近优化/建模运行：暂无")
-        ttk.Label(status, textvariable=self.optimization_var, style="Muted.TLabel").pack(
-            anchor="w", pady=(6, 0)
-        )
-
-        candidate = ttk.LabelFrame(root, text="候选新版本（要审核批准的文件）", padding=8)
-        candidate.pack(fill="x", padx=8, pady=6)
-        path_row = ttk.Frame(candidate)
-        path_row.pack(fill="x")
-        ttk.Label(path_row, text="文件:").pack(side="left")
-        self.candidate_var = tk.StringVar()
-        self.candidate_var.trace_add("write", lambda *_: self._update_candidate_status())
-        self.candidate_entry = ttk.Entry(path_row, textvariable=self.candidate_var)
-        self.candidate_entry.pack(side="left", fill="x", expand=True, padx=6)
-        self.candidate_entry.bind("<FocusOut>", lambda _event: self._save_ui_state())
-        ttk.Button(path_row, text="浏览...", command=self.browse_candidate).pack(side="left")
-        ttk.Button(path_row, text="打开所在文件夹", command=self.open_candidate_dir).pack(side="left", padx=4)
-        self.full_path_var = tk.StringVar(value="完整路径：")
-        self.full_path_label = ttk.Label(
-            candidate, textvariable=self.full_path_var, style="Muted.TLabel", wraplength=1020
-        )
-        self.full_path_label.pack(fill="x", pady=(6, 0))
-        candidate.bind(
-            "<Configure>",
-            lambda event: self.full_path_label.configure(wraplength=max(200, event.width - 40)),
-        )
-        self.candidate_status_var = tk.StringVar(value="（未选择候选文件）")
-        ttk.Label(candidate, textvariable=self.candidate_status_var, foreground="#555").pack(
-            fill="x", pady=(6, 0)
-        )
-        self.request_info_var = tk.StringVar(value="请求来源：（未选择候选）")
-        ttk.Label(candidate, textvariable=self.request_info_var, style="Muted.TLabel", wraplength=1020).pack(
-            fill="x"
-        )
-        action_row = ttk.Frame(candidate)
-        action_row.pack(fill="x", pady=(6, 0))
-        ttk.Button(action_row, text="检查候选版本", command=self.check_candidate, style="Accent.TButton").pack(side="left")
-        self.full_diff_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(action_row, text="显示完整差异（可选）", variable=self.full_diff_var).pack(
-            side="left", padx=8
-        )
-        ttk.Button(action_row, text="编辑来源信息", command=self.edit_source).pack(side="left")
-
-        actions = ttk.Frame(root, padding=(8, 0))
-        actions.pack(fill="x")
-        ttk.Button(actions, text="批准并更新 allowlist", command=self.apply_approval, style="Accent.TButton").pack(side="left")
-        self.pending_button = ttk.Button(
-            actions,
-            text="待审批请求 (0)",
-            command=self.show_pending_requests,
-            style="Secondary.TButton",
-        )
-        self.pending_button.pack(side="left", padx=6)
-        self.optimization_button = ttk.Button(
-            actions,
-            text="优化运行 (0)",
-            command=self.show_optimization_runs,
-            style="Secondary.TButton",
-        )
-        self.optimization_button.pack(side="left", padx=6)
-        ttk.Button(actions, text="编辑参数（表单）", command=self.edit_schema).pack(side="left", padx=6)
-        ttk.Button(actions, text="打开 approved 目录", command=self.open_approved_dir).pack(side="left", padx=6)
-        ttk.Checkbutton(
-            actions,
-            text="桌面通知",
-            variable=self.notifications_var,
-            command=self._save_ui_state,
-        ).pack(side="left", padx=(12, 2))
-        ttk.Button(actions, text="测试通知", command=self.test_notification).pack(side="left", padx=4)
-        ttk.Button(actions, text="退出", command=self._on_close).pack(side="right")
-
-        policy = ttk.Frame(root, padding=(8, 4))
-        policy.pack(fill="x")
-        ttk.Checkbutton(
-            policy,
-            text="低风险自动批准（离开电脑时；默认关闭）",
-            variable=self.auto_approval_var,
-            command=self._toggle_auto_approval,
-        ).pack(side="left")
-        ttk.Label(
-            policy,
-            textvariable=self.auto_approval_status_var,
-            style="Muted.TLabel",
-        ).pack(side="left", padx=10)
-
-        logbox = ttk.LabelFrame(root, text="检查摘要 / 日志", padding=8)
-        logbox.pack(fill="both", expand=True, padx=8, pady=6)
-        self.log = scrolledtext.ScrolledText(
-            logbox, wrap="word", state="disabled", bg="#0B1220", fg="#E2E8F0",
-            insertbackground="#E2E8F0", relief="flat", font=("Consolas", 9),
-            padx=10, pady=8,
-        )
-        self.log.pack(fill="both", expand=True)
+        self.pages = ttk.Notebook(root)
+        self.pages.pack(fill="both", expand=True, padx=14, pady=(10, 12))
+        pane_options = dict(refresh=self._refresh_pending_requests, review=self._load_request,
+                            reject=self._reject_request, remove=self._delete_history)
+        self.inbox_view = RequestPane(self.pages, history=False, **pane_options)
+        self.history_view = RequestPane(self.pages, history=True, **pane_options)
+        self.editor = ttk.Frame(self.pages, padding=10)
+        self.pages.add(self.inbox_view, text="待审批")
+        self.pages.add(self.history_view, text="审批历史")
+        self.pages.add(self.editor, text="Builder 审查")
+        self._build_editor()
+        self.pages.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.refresh()
         self._restore_ui_state()
         self._update_auto_approval_status()
@@ -356,9 +198,120 @@ class ApproverApp:
             requests_getter=approval_pending_dir,
         )
         self.watcher.start()
-        self.root.after(1000, self._refresh_pending_requests)
+        self._refresh_pending_requests()
         self.root.after(300, self._tick_optimization)
         self.root.after(1500, self._tick_auto_approval)
+
+    def _build_editor(self) -> None:
+        split = tk.PanedWindow(self.editor, orient="horizontal", sashwidth=7, bg=LINE,
+                               relief="flat", bd=0, opaqueresize=True)
+        split.pack(fill="both", expand=True)
+        left = ttk.Frame(split)
+        split.add(left, minsize=285, stretch="always")
+        canvas = tk.Canvas(left, width=540, height=400, bg=CARD, bd=0, highlightthickness=0)
+        bar = ttk.Scrollbar(left, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        form = ttk.Frame(canvas, padding=(8, 6, 12, 10))
+        item = canvas.create_window(0, 0, window=form, anchor="nw")
+        form.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
+        def section(title):
+            ttk.Label(form, text=title, foreground=TEAL, font=(FONT, 12, "bold")).pack(
+                anchor="w", pady=(12, 6))
+        def path_row(variable, command):
+            row = ttk.Frame(form)
+            row.pack(fill="x")
+            field = ttk.Entry(row, textvariable=variable)
+            field.pack(side="left", fill="x", expand=True)
+            ttk.Button(row, text="浏览…", command=command).pack(side="right", padx=(5, 0))
+            return field
+
+        section("批准清单")
+        self.allowlist_var = tk.StringVar(value=str(self.allowlist_path))
+        path_row(self.allowlist_var, self.browse_allowlist).bind("<Return>", lambda _: self.refresh())
+        row = ttk.Frame(form)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="刷新清单", command=self.refresh).pack(side="left")
+        ttk.Button(row, text="打开目录", command=self.open_allowlist_dir).pack(side="left", padx=5)
+        section("已批准的 Builder")
+        row = ttk.Frame(form)
+        row.pack(fill="x")
+        self.builder_var = tk.StringVar()
+        self.builder_combo = ttk.Combobox(row, textvariable=self.builder_var, state="readonly")
+        self.builder_combo.pack(side="left", fill="x", expand=True)
+        self.builder_combo.bind("<<ComboboxSelected>>", lambda _: self.on_select())
+        ttk.Button(row, text="检查状态", command=self.check_current).pack(side="right", padx=(5, 0))
+        self.status_var = tk.StringVar()
+        self.status_label = ttk.Label(form, textvariable=self.status_var, style="Muted.TLabel", wraplength=380)
+        self.status_label.pack(anchor="w", pady=4)
+        self.detail = scrolledtext.ScrolledText(form, height=4, width=1, wrap="char", state="disabled",
+                                                fg=TEXT, bg="#f3f7f6", relief="flat", font=("Consolas", 9),
+                                                padx=8, pady=5)
+        self.detail.pack(fill="x")
+        row = ttk.Frame(form)
+        row.pack(fill="x", pady=5)
+        ttk.Button(row, text="编辑参数", command=self.edit_schema).pack(side="left")
+        ttk.Button(row, text="打开批准目录", command=self.open_approved_dir).pack(side="left", padx=5)
+        section("候选文件")
+        self.candidate_var = tk.StringVar()
+        self.candidate_entry = path_row(self.candidate_var, self.browse_candidate)
+        self.candidate_entry.bind("<FocusOut>", lambda _: self._save_ui_state())
+        self.candidate_var.trace_add("write", lambda *_: self._update_candidate_status())
+        self.full_path_var = tk.StringVar()
+        self.candidate_status_var = tk.StringVar(value="请选择候选文件。")
+        self.request_info_var = tk.StringVar()
+        info = []
+        for variable in (self.candidate_status_var, self.request_info_var):
+            label = ttk.Label(form, textvariable=variable, style="Muted.TLabel", wraplength=380)
+            label.pack(fill="x", pady=3)
+            info.append(label)
+        def wrap_info(event):
+            for label in info + [self.status_label]:
+                label.configure(wraplength=max(120, event.width - 25))
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        form.bind("<Configure>", wrap_info)
+        row = ttk.Frame(form)
+        row.pack(fill="x", pady=4)
+        ttk.Button(row, text="打开文件夹", command=self.open_candidate_dir).pack(side="left")
+        ttk.Button(row, text="编辑来源信息", command=self.edit_source).pack(side="left", padx=5)
+        self.full_diff_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(form, text="显示完整差异", variable=self.full_diff_var).pack(anchor="w", pady=5)
+        row = ttk.Frame(form)
+        row.pack(fill="x", pady=3)
+        ttk.Button(row, text="检查候选版本", command=self.check_candidate).pack(side="left")
+        ttk.Button(row, text="批准并更新清单", command=self.apply_approval,
+                   style="Accent.TButton").pack(side="left", padx=5)
+
+        right = ttk.Frame(split, padding=(12, 5))
+        split.add(right, minsize=240, stretch="always")
+        ttk.Label(right, text="检查记录", font=(FONT, 12, "bold")).pack(anchor="w", pady=(4, 7))
+        self.log = scrolledtext.ScrolledText(right, width=30, height=7, wrap="char", state="disabled",
+                                             bg=NAVY, fg="#e3f1ee", relief="flat", font=("Consolas", 10),
+                                             padx=12, pady=9)
+        self.log.pack(fill="both", expand=True)
+        self.optimization_var = tk.StringVar()
+        opt_info = ttk.Label(right, textvariable=self.optimization_var, style="Muted.TLabel", wraplength=350)
+        opt_info.pack(fill="x", pady=6)
+        right.bind("<Configure>", lambda e: opt_info.configure(wraplength=max(120, e.width - 26)))
+        self.optimization_button = ttk.Button(right, text="优化运行", command=self.show_optimization_runs)
+        self.optimization_button.pack(anchor="w")
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Checkbutton(row, text="桌面通知", variable=self.notifications_var,
+                        command=self._save_ui_state).pack(side="left")
+        ttk.Button(row, text="测试通知", command=self.test_notification).pack(side="left", padx=6)
+        def wheel(event):
+            canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            return "break"
+        def bind_wheel(widget):
+            if isinstance(widget, (tk.Text, ttk.Combobox)):
+                return
+            widget.bind("<MouseWheel>", wheel, add="+")
+            for child in widget.winfo_children():
+                bind_wheel(child)
+        bind_wheel(form)
 
     # ---- helpers -----------------------------------------------------
     def _log(self, text: str) -> None:
@@ -411,9 +364,9 @@ class ApproverApp:
     # ---- low-risk auto approval --------------------------------------
     def _update_auto_approval_status(self) -> None:
         if self.auto_approval_var.get():
-            self.auto_approval_status_var.set("自动批准：开启（仅低风险候选，每 5 秒扫描）")
+            self.auto_approval_status_var.set("每 5 秒检查")
         else:
-            self.auto_approval_status_var.set("自动批准：关闭（默认，人工审批）")
+            self.auto_approval_status_var.set("手动模式")
 
     def _toggle_auto_approval(self) -> None:
         if self.auto_approval_var.get():
@@ -498,162 +451,82 @@ class ApproverApp:
             pass
 
     # ---- approval request inbox --------------------------------------
+    def _on_tab_changed(self, _event=None) -> None:
+        if self.pages.select() != str(self.editor):
+            self._refresh_pending_requests()
+
     def _refresh_pending_requests(self) -> None:
         try:
             reconcile_approval_requests(self.allowlist_path)
-        except Exception:  # noqa: BLE001 - stale cleanup must not break the UI
-            pass
-        try:
             self.pending_requests = list_pending_requests()
-        except Exception:  # noqa: BLE001
-            self.pending_requests = []
-        # A request loaded in the editor may have been approved/superseded by
-        # another process (including another GUI window). Never keep approving
-        # a stale row; the next click must select a still-pending request.
-        if self._active_request is not None:
-            active_id = str(self._active_request.get("request_id") or "")
-            if not any(str(row.get("request_id") or "") == active_id for row in self.pending_requests):
-                self._active_request = None
-                self._log("[request] active request is no longer pending; cleared")
-        try:
-            self.pending_button.configure(text="待审批请求 (%d)" % len(self.pending_requests))
-            if self._pending_refresh_cb is not None:
-                try:
-                    self._pending_refresh_cb()
-                except tk.TclError:
-                    self._pending_refresh_cb = None
-            if self._pending_refresh_after is None:
-                self._pending_refresh_after = self.root.after(
-                    4000, self._scheduled_pending_refresh
-                )
-        except tk.TclError:
-            pass
+            self.inbox_view.update_rows(self.pending_requests)
+            self.pages.tab(self.inbox_view, text="待审批  %d" % len(self.pending_requests))
+            if self.pages.select() == str(self.history_view):
+                self.history_view.update_rows(list_history())
+            if self._active_request:
+                active_id = self._active_request["request_id"]
+                if all(row.get("request_id") != active_id for row in self.pending_requests):
+                    self._active_request = None
+                    self._log("[request] 此申请已处理，请回到待审批列表查看最新请求。")
+        except (OSError, ValueError, TimeoutError) as exc:
+            self._log("读取审批队列失败：%s" % exc)
+            self.inbox_view.count.configure(text="暂时无法刷新审批队列")
+            self.history_view.count.configure(text="暂时无法刷新审批记录")
+        if self._pending_refresh_after is None:
+            self._pending_refresh_after = self.root.after(4000, self._scheduled_pending_refresh)
 
     def _scheduled_pending_refresh(self) -> None:
         self._pending_refresh_after = None
         self._refresh_pending_requests()
 
-    def _canonical_candidate(self) -> str:
-        candidate = self._candidate()
-        return str(candidate.resolve()) if candidate is not None else ""
-
-    def show_pending_requests(self) -> None:
+    def _load_request(self, row: dict) -> None:
         self._refresh_pending_requests()
-        dialog = tk.Toplevel(self.root)
-        dialog.title("待审批请求")
-        dialog.geometry("980x480")
-        dialog.transient(self.root)
-        dialog.grab_set()
+        request = next((r for r in self.pending_requests if r.get("request_id") == row.get("request_id")), None)
+        if not request or request != row:
+            messagebox.showinfo("申请已更新", "请查看刷新后的申请，再开始审查。", parent=self.root)
+            return
+        builder = str(request.get("builder_id") or "")
+        candidate = str(request.get("candidate") or "")
+        self._active_request = request
+        self._reviewed_request_id = request["request_id"]
+        values = list(self.builder_combo["values"])
+        if builder not in values:
+            self.builder_combo["values"] = values + [builder]
+        self.builder_var.set(builder)
+        self.current_id = builder
+        self.candidate_var.set(candidate)
+        if request.get("request_type") == "new_builder":
+            self.status_var.set("新 Builder · 等待注册")
+            self.status_label.configure(foreground=TEAL)
+            spec = request.get("new_builder") or {}
+            self._set_detail("入口：%s\n输出目录：%s" % (spec.get("entrypoint", "run"), ", ".join(spec.get("output_roots") or [])))
+        else:
+            self.check_current()
+        self.pages.select(self.editor)
+        self._log("[request] %s · %s" % (request["request_id"][:12], builder))
+        if request.get("request_type") == "schema_only":
+            self.root.after_idle(self.edit_schema)
 
-        ttk.Label(
-            dialog,
-            text="这些请求由守卫的 request_builder_approval 工具生成；选择一项载入候选文件。",
-            style="Muted.TLabel",
-            padding=10,
-        ).pack(fill="x")
+    def _reject_request(self, row: dict) -> None:
+        if not messagebox.askyesno("驳回申请", "驳回 %s 的这条申请？驳回结果将保存在审批历史中。" %
+                                   row.get("builder_id"), icon="warning", default="no", parent=self.root):
+            return
+        try:
+            decide_request(row["request_id"], "denied", decided_by=getpass.getuser(),
+                           allowlist_path=self.allowlist_path)
+        except (ValueError, OSError, TimeoutError) as exc:
+            messagebox.showerror("驳回失败", str(exc), parent=self.root)
+        self._refresh_pending_requests()
 
-        columns = ("time", "builder", "type", "candidate", "reason", "source")
-        tree = ttk.Treeview(dialog, columns=columns, show="headings", selectmode="browse")
-        for key, title, width in (
-            ("time", "请求时间", 150),
-            ("builder", "Builder", 100),
-            ("type", "类型", 100),
-            ("candidate", "候选文件", 280),
-            ("reason", "原因", 320),
-            ("source", "来源", 160),
-        ):
-            tree.heading(key, text=title)
-            tree.column(key, width=width, anchor="w", stretch=key in {"candidate", "reason"})
-        tree.pack(fill="both", expand=True, padx=10)
-
-        def redraw() -> None:
-            if not dialog.winfo_exists():
-                return
-            selected = set(tree.selection())
-            tree.delete(*tree.get_children())
-            for row in self.pending_requests:
-                source = " / ".join(
-                    part for part in (
-                        str(row.get("platform") or ""),
-                        str(row.get("session_title") or ""),
-                    ) if part
-                )
-                iid = str(row.get("request_id"))
-                tree.insert(
-                    "",
-                    "end",
-                    iid=iid,
-                    values=(
-                        str(row.get("requested_at") or ""),
-                        str(row.get("builder_id") or ""),
-                        str(row.get("request_type") or ""),
-                        str(row.get("candidate") or ""),
-                        str(row.get("reason") or ""),
-                        source,
-                    ),
-                )
-                if iid in selected:
-                    tree.selection_add(iid)
-
-        def refresh() -> None:
-            self._refresh_pending_requests()
-            redraw()
-
-        def close_dialog() -> None:
-            self._pending_refresh_cb = None
-            self._pending_dialog = None
-            dialog.destroy()
-
-        self._pending_dialog = dialog
-        self._pending_refresh_cb = redraw
-        refresh()
-
-        def load_selected() -> None:
-            selection = tree.selection()
-            if not selection:
-                messagebox.showinfo("先选择请求", "请先选择一个待审批请求。", parent=dialog)
-                return
-            request_id = selection[0]
-            request = next((r for r in self.pending_requests if str(r.get("request_id")) == request_id), None)
-            if request is None:
-                return
-            builder = str(request.get("builder_id") or "")
-            if builder:
-                values = list(self.builder_combo["values"])
-                if builder not in values:
-                    self.builder_combo["values"] = values + [builder]
-                self.builder_var.set(builder)
-                self.current_id = builder
-                if str(request.get("request_type")) != "new_builder":
-                    self.check_current()
-                else:
-                    self.status_var.set("新 builder 注册（批准后写入 allowlist）")
-                    self.status_label.configure(foreground="#555")
-                    self._set_detail(
-                        "builder: %s\n候选: %s\nentrypoint: %s\noutput_roots: %s"
-                        % (builder, request.get("candidate", ""),
-                           (request.get("new_builder") or {}).get("entrypoint", "run"),
-                           ", ".join((request.get("new_builder") or {}).get("output_roots") or []))
-                    )
-            candidate = str(request.get("candidate") or "")
-            if candidate:
-                self.candidate_var.set(candidate)
-            self._active_request = request
-            self._log(
-                "[request] loaded %s (%s, %s)"
-                % (request_id[:12], builder, candidate)
-            )
-            close_dialog()
-            if str(request.get("request_type")) == "schema_only":
-                self.root.after(100, self.edit_schema)
-
-        buttons = ttk.Frame(dialog, padding=10)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="载入选中请求", command=load_selected, style="Accent.TButton").pack(side="left")
-        ttk.Button(buttons, text="刷新", command=refresh).pack(side="left", padx=6)
-        ttk.Button(buttons, text="关闭", command=close_dialog).pack(side="right")
-        tree.bind("<Double-1>", lambda _event: load_selected())
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+    def _delete_history(self, row: dict) -> None:
+        if not messagebox.askyesno("删除历史记录", "从审批历史中删除 %s 的这条记录？已生效的审批决定仍然有效。" %
+                                   row.get("builder_id"), icon="warning", default="no", parent=self.root):
+            return
+        try:
+            delete_history(row["request_id"])
+        except (ValueError, OSError, TimeoutError) as exc:
+            messagebox.showerror("删除失败", str(exc), parent=self.root)
+        self._refresh_pending_requests()
 
     # ---- optimisation provenance ------------------------------------
     def _tick_optimization(self) -> None:
@@ -775,34 +648,24 @@ class ApproverApp:
 
     # ---- chrome ------------------------------------------------------
     def _build_header(self, root: tk.Tk) -> None:
-        header = tk.Frame(root, bg=NAVY, height=96)
+        header = tk.Frame(root, bg=NAVY, padx=20, pady=10)
         header.pack(fill="x")
-        header.pack_propagate(False)
         self._logo_img = None
-        logo_path = asset_path("aedt_builder_approver_128.png")
+        logo_path = asset_path("aedt_builder_approver_64.png")
         if logo_path.is_file():
-            try:
-                self._logo_img = tk.PhotoImage(file=str(logo_path))
-                tk.Label(header, image=self._logo_img, bg=NAVY).pack(
-                    side="left", padx=(22, 14), pady=14
-                )
-            except Exception:  # noqa: BLE001
-                self._logo_img = None
-        text_frame = tk.Frame(header, bg=NAVY)
-        text_frame.pack(side="left", fill="y", pady=(17, 0))
-        tk.Label(
-            text_frame, text="AEDT Builder Approver", bg=NAVY, fg="#F8FAFC",
-            font=("Segoe UI Semibold", 20),
-        ).pack(anchor="w")
-        tk.Label(
-            text_frame,
-            text="Operator console · review builder capabilities, not every run",
-            bg=NAVY, fg="#94A3B8", font=("Segoe UI", 10),
-        ).pack(anchor="w", pady=(3, 0))
-        tk.Label(
-            header, text="LOCAL  ·  OPERATOR", bg="#132B3A", fg="#5EEAD4",
-            font=("Segoe UI Semibold", 9), padx=10, pady=5,
-        ).pack(side="right", padx=22)
+            self._logo_img = tk.PhotoImage(file=str(logo_path)).subsample(2)
+            tk.Label(header, image=self._logo_img, bg=NAVY, bd=0).pack(side="left", padx=(0, 10))
+        brand = tk.Frame(header, bg=NAVY)
+        brand.pack(side="left")
+        tk.Label(brand, text=f"AEDT BUILDER · {VERSION}", font=("Segoe UI", 8, "bold"),
+                 bg=NAVY, fg="#9cd8cf").pack(anchor="w")
+        tk.Label(brand, text="审批中心", font=(FONT, 17, "bold"),
+                 bg=NAVY, fg="white").pack(anchor="w")
+        self.auto_check = ttk.Checkbutton(header, text="低风险自动审批", style="Header.TCheckbutton",
+                                          variable=self.auto_approval_var, command=self._toggle_auto_approval)
+        self.auto_check.pack(side="right")
+        tk.Label(header, textvariable=self.auto_approval_status_var, bg=NAVY, fg="#a5c9c1",
+                 font=(FONT, 9)).pack(side="right", padx=9)
         icon_path = asset_path("aedt_builder_approver.ico")
         if icon_path.is_file():
             try:
@@ -829,6 +692,8 @@ class ApproverApp:
             initialfile=initialfile,
         )
         if path:
+            self._active_request = None
+            self._reviewed_request_id = None
             self.candidate_var.set(path)
             self._save_ui_state()
 
@@ -864,6 +729,9 @@ class ApproverApp:
             self._log("错误: %r" % (exc,))
 
     def on_select(self) -> None:
+        if self.builder_var.get() != self.current_id:
+            self._active_request = None
+            self._reviewed_request_id = None
         self.current_id = self.builder_var.get() or None
         self.check_current()
         self._update_candidate_status()
@@ -903,7 +771,7 @@ class ApproverApp:
     def _update_candidate_status(self) -> None:
         entry = self._entry()
         candidate = self._candidate()
-        if not entry or candidate is None or not candidate.is_file():
+        if candidate is None or not candidate.is_file():
             self.candidate_status_var.set("（未选择有效的候选文件）")
             self.request_info_var.set("请求来源：（未选择候选）")
             self.full_path_var.set("完整路径：")
@@ -915,9 +783,11 @@ class ApproverApp:
         self.full_path_var.set("完整路径：%s" % candidate)
         self._watch_candidate = str(candidate)
         try:
-            current_hash = str(entry.get("sha256", "")).lower()
+            current_hash = str((entry or {}).get("sha256", "")).lower()
             candidate_hash = sha256(candidate)
-            if candidate_hash == current_hash:
+            if not entry:
+                self.candidate_status_var.set("新候选文件 · SHA-256 %s" % candidate_hash[:16])
+            elif candidate_hash == current_hash:
                 self.candidate_status_var.set(
                     "候选与当前已批准版本一致（sha256 %s）" % candidate_hash[:16]
                 )
@@ -928,6 +798,8 @@ class ApproverApp:
             meta, path, stale = load_request_metadata(candidate)
             self.request_meta, self.request_meta_path = meta, path
             self.request_meta_stale = stale
+            if self._active_request and self._active_request.get("candidate_sha256") == candidate_hash:
+                meta = self._active_request
             source = format_source(meta)
             line = "请求来源：%s    请求时间：%s" % (source, request_time(meta, candidate))
             reason = str(meta.get("reason") or "") if meta else ""
@@ -1079,9 +951,12 @@ class ApproverApp:
         if candidate is None or not candidate.is_file() or (not entry and not is_new):
             messagebox.showwarning("缺少文件", "请先选择 builder 和候选脚本文件。")
             return
-        source = format_source(self.request_meta)
-        requested_at = request_time(self.request_meta, candidate)
-        reason = str(self.request_meta.get("reason") or "") if self.request_meta else ""
+        if self._reviewed_request_id and not self._active_request:
+            messagebox.showinfo("申请已处理", "这条申请已结束，请从待审批列表选择新申请。", parent=self.root)
+            return
+        source = format_source(request)
+        requested_at = request_time(request, candidate)
+        reason = str(request.get("reason") or "")
         old_hash = str((entry or {}).get("sha256", "")).lower()
         new_hash = sha256(candidate)
         merged_params = dict((entry or {}).get("params") or {})
@@ -1114,7 +989,6 @@ class ApproverApp:
         if not messagebox.askyesno("确认批准", message):
             return
         try:
-            request = self._active_request or self.request_meta or {}
             if request.get("request_id"):
                 if (request.get("builder_id") != self.current_id or
                         Path(request.get("candidate", "")).resolve() != candidate.resolve() or
@@ -1137,7 +1011,7 @@ class ApproverApp:
                         "requested_at": requested_at, "requested_source": source, "approved_at": approved_at,
                         "approved_by": getpass.getuser(), "previous_sha256": old_hash,
                         "approved_sha256": digest, "schema_added": schema_changes}
-                commit_entry(self.allowlist_path, self.current_id, entry, {**entry, "script": str(target.resolve()),
+                commit_manual_entry(self.allowlist_path, self.current_id, entry, {**entry, "script": str(target.resolve()),
                              "sha256": digest, "params": merged_params, "approval": meta})
             self._log("[apply] %s · %s" % (self.current_id, digest))
             messagebox.showinfo(
@@ -1193,14 +1067,22 @@ def self_test(allowlist: Path) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--allowlist", default=str(DEFAULT_ALLOWLIST))
-    parser.add_argument("--approved-dir", default=str(DEFAULT_APPROVED_DIR))
+    parser.add_argument("--version", action="version", version=f"AEDT Builder Approver {VERSION}")
+    parser.add_argument("--allowlist")
+    parser.add_argument("--approved-dir")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--report", default="")
     parser.add_argument("--test-notify", action="store_true")
     args = parser.parse_args()
     if args.test_notify:
         return 0 if windows_toast("AEDT Builder Approver", "通知测试成功") else 1
+    try:
+        args.allowlist, args.approved_dir = map(str, desktop_paths(args.allowlist, args.approved_dir))
+    except ValueError as exc:
+        if args.self_test:
+            return 2
+        messagebox.showerror("无法打开审批工作台", str(exc))
+        return 2
     if args.self_test:
         code = self_test(Path(args.allowlist))
         if args.report:

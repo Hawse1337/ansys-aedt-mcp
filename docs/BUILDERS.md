@@ -69,17 +69,27 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-Double-click `AEDT Builder Approver.exe` (desktop copy; source at
-`tools/builder_approver_gui.py`). It is a small Tkinter operator tool:
+Double-click `AEDT Builder Approver.exe` to open the approval desk. In **待审批**,
+select a request to read or copy its full reason. Drag a column boundary to adjust
+its width or the divider below the table to give the request details more room.
+Choose **审查申请** to inspect the candidate and its diff, or **驳回申请** to
+return a rejection to the requester.
 
-1. select the builder (for example `p0_model`);
-2. choose the candidate script;
-3. click **Check candidate version** to inspect the summary/diff;
-4. click **Approve & update allowlist**.
+**审批历史** includes pending requests and completed decisions. It distinguishes
+manual and automatic approvals. Deleting a completed history row clears its
+details from the desk. The registered builder and the decision receipt used by
+the guard remain available. **Builder 审查** supports selecting a candidate
+directly. Approving it verifies the SHA-256, stages the script and updates the
+allowlist atomically.
 
-The GUI recomputes the SHA-256, copies the candidate to
-`C:\ProgramData\ansys-aedt-mcp\approved\<builder>.py`, backs up the allowlist, and updates it
-atomically. The CLI (`tools/approve_builder.py`) remains available for automation.
+For a project-specific desktop install, `%LOCALAPPDATA%\ansys-aedt-mcp\approver-profile.json`
+can set `allowlist`, `state_dir` and optionally `approved_dir` to absolute paths.
+A double-click then opens that project's registry, approval history and UI settings.
+Explicit target arguments or inbox/state environment overrides take precedence.
+
+Build the Windows executable with `scripts/build_approver.ps1`, using a Python
+environment with Tk and PyInstaller 6. The GUI entry point is
+`tools/builder_approver_gui.py`.
 
 ## GUI v4 request metadata
 

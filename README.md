@@ -56,7 +56,7 @@ Then connect an MCP client to `.\mcp_server.py` (stdio). See
 | unmanaged detection | `guard_status` lists every live `ansysedt.exe` as managed/unmanaged and reports `scan.enforcement` |
 | arbitrary code | `run_python_code` / `run_python_script` refused at MCP and worker layers unless a human operator enables them |
 | approved builders | `run_approved_builder` executes an operator-allowlisted builder (script hash + typed params + output roots) so agents can run repeated campaigns autonomously without per-run code opt-in |
-| approval requests | `request_builder_approval` lets an agent submit a candidate path + reason; the guard computes hashes, writes a pending request, and never edits the allowlist. The v1.7 GUI watches the request inbox, auto-refreshes pending rows, and clears stale approvals |
+| approval requests | `request_builder_approval` records the candidate hash and reason. The desktop approver displays the full reason, supports rejection, and keeps a history of manual and automatic decisions. |
 | tokens | `AEDT_GUARD_ENFORCE=1` binds run tokens to project/design/setup for the dedicated solve entries; operator-approved builders are vetted code and are not token-enforced |
 | audit | launch/release and guarded-run commands land in `guard_audit.jsonl` with enforcement-mode fields |
 | identity | PyAEDT app objects are checked against the verified desktop |
@@ -89,8 +89,9 @@ request_builder_approval(
 The guard computes the candidate SHA-256, reads the old approved hash, writes
 `approval_requests/pending/<request_id>.json`, writes the candidate sidecar, and returns the
 request id. `run_approved_builder` returns `approval_required` with `next_tool` and a minimal
-template when it detects a hash/schema mismatch. The approver GUI (v9) watches the pending inbox,
-raises a notification and can load/approve the candidate; approval still requires the operator.
+template when it detects a hash/schema mismatch. Open a request in the desktop approver to review
+the candidate and approve or reject it. When an operator enables low-risk automatic approval,
+its decisions also appear in the approval history.
 See [docs/AI_BUILDER_APPROVAL_REQUEST.md](docs/AI_BUILDER_APPROVAL_REQUEST.md) and
 [docs/BUILDERS.md](docs/BUILDERS.md).
 
@@ -230,14 +231,13 @@ This is zero-approval and does not require editing a builder.
 
 ## Verification
 
-- Offline suite: **525 passed, 1 skipped, 118 subtests**.
+- Run the offline suite from the repository root with `python -m pytest`.
 - Approved-builder workflow: [docs/BUILDERS.md](docs/BUILDERS.md).
 - Live on AEDT 2026 R1 / PyAEDT 1.10.0: unmanaged attach refused, guard-launched session
   `managed: true`, `run_python_code` refused.
-- Releases and the hardened package are published at:
-  https://github.com/Hawse1337/pyaedt-mcp-hardening-kit/releases
+- Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.7.1)
+## Enforcement boundary (v1.8.0)
 
 Guard-launched AEDT sessions are recorded and only those sessions can be attached through
 the guard. `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every

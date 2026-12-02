@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.8.0 - 2026-12-03
+
+- **Desktop approval inbox.** Resize columns and the detail pane to read and copy
+  long request reasons. The redesigned Windows app includes a new icon and shows
+  a check mark when low-risk automatic approval is enabled.
+- **Rejections and decision history.** Reject a pending builder request from
+  the inbox. The history shows pending requests, manual approvals, automatic
+  approvals and rejections. Existing records distinguish a matching allowlist
+  from an explicit decision when the original approval method is unavailable.
+- **History cleanup and recovery.** Deleting a completed history row clears
+  its details and preserves a receipt for waiters and approval budgets. After
+  an interrupted approval, reconciliation recovers the recorded decision method
+  from the allowlist when available.
+- **Project-specific desktop inbox.** A per-user profile selects the guard
+  state directory, builder allowlist and approved-script directory on launch.
+
 ## 1.7.1 - 2026-12-02
 
 - **Physics pre-registration gate.** `run_approved_builder` can require a

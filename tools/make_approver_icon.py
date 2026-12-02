@@ -1,82 +1,85 @@
-# -*- coding: utf-8 -*-
-"""Generate the AEDT Builder Approver logo/icon (source asset)."""
-from __future__ import annotations
-
+"""Regenerate the Builder Approver's document-and-check icon with Pillow."""
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
-OUT = Path(r"C:\ProgramData\ansys-aedt-mcp\tools\assets")
-OUT.mkdir(parents=True, exist_ok=True)
+# Artwork coordinates are in points on a 128 × 128 canvas.
+SCALE = 12
+CANVAS = (128 * SCALE, 128 * SCALE)
+ASSETS = Path(__file__).resolve().parent / "assets"
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
-S = 2048  # supersampled canvas
-img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-draw = ImageDraw.Draw(img)
 
-# rounded-square gradient background
-for y in range(S):
-    t = y / (S - 1)
-    r = int(8 + (18 - 8) * t)
-    g = int(15 + (32 - 15) * t)
-    b = int(30 + (52 - 30) * t)
-    draw.line([(0, y), (S, y)], fill=(r, g, b, 255))
-mask = Image.new("L", (S, S), 0)
-ImageDraw.Draw(mask).rounded_rectangle([0, 0, S - 1, S - 1], radius=430, fill=255)
-img.putalpha(mask)
-draw = ImageDraw.Draw(img)
+def pt(x, y):
+    return round(x * SCALE), round(y * SCALE)
 
-# subtle glow ring
-draw.ellipse([250, 250, S - 250, S - 250], outline=(45, 212, 191, 40), width=10)
 
-# shield
-shield = [
-    (S * 0.50, S * 0.16),
-    (S * 0.78, S * 0.27),
-    (S * 0.755, S * 0.605),
-    (S * 0.50, S * 0.85),
-    (S * 0.245, S * 0.605),
-    (S * 0.22, S * 0.27),
-]
-draw.polygon(shield, fill=(10, 45, 55, 255))
-draw.line(shield + [shield[0]], fill=(45, 212, 191, 255), width=34, joint="curve")
+def rounded_box(left, top, right, bottom, radius):
+    mask = Image.new("L", CANVAS)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [pt(left, top), pt(right, bottom)], radius=radius * SCALE, fill=255
+    )
+    return mask
 
-# inner shield
-inner = [
-    (S * 0.50, S * 0.23),
-    (S * 0.71, S * 0.315),
-    (S * 0.69, S * 0.58),
-    (S * 0.50, S * 0.78),
-    (S * 0.31, S * 0.58),
-    (S * 0.29, S * 0.315),
-]
-draw.polygon(inner, outline=(20, 120, 120, 255), width=8)
 
-# antenna arcs (top-right)
-for i, radius in enumerate((150, 230, 310)):
-    box = [S * 0.5 - radius, S * 0.5 - radius, S * 0.5 + radius, S * 0.5 + radius]
-    draw.arc(box, start=-55, end=15, fill=(245, 158, 11, 235), width=26)
-    break
+def gradient(top, bottom):
+    ramp = Image.linear_gradient("L").resize(CANVAS)
+    return Image.composite(Image.new("RGB", CANVAS, bottom), Image.new("RGB", CANVAS, top), ramp)
 
-# check mark
-check = [(S * 0.365, S * 0.50), (S * 0.465, S * 0.60), (S * 0.645, S * 0.395)]
-draw.line(check, fill=(248, 250, 252, 255), width=64, joint="curve")
-for point in check:
-    draw.ellipse(
-        [point[0] - 32, point[1] - 32, point[0] + 32, point[1] + 32],
-        fill=(248, 250, 252, 255),
+
+def draw_icon():
+    tile = rounded_box(1, 1, 127, 127, 29)
+    artwork = gradient("#203E51", "#101E33")
+
+    back = rounded_box(22, 24, 87, 101, 10).rotate(
+        10, resample=Image.Resampling.BICUBIC, center=pt(54, 62)
+    )
+    artwork.paste(gradient("#53D4C3", "#198284"), mask=back)
+
+    # A folded corner makes the front sheet recognizable at taskbar scale.
+    front = rounded_box(34, 25, 105, 104, 11)
+    ImageDraw.Draw(front).polygon(
+        [pt(78, 24.9), pt(106, 24.9), pt(106, 53)], fill=0
+    )
+    shadow = ImageChops.offset(front, -SCALE, 3 * SCALE).filter(ImageFilter.GaussianBlur(3 * SCALE))
+    artwork.paste("#133843", mask=shadow.point(lambda value: value * 0.55))
+    artwork.paste(gradient("#DEFFF4", "#76E4C3"), mask=front)
+
+    fold = Image.new("L", CANVAS)
+    ImageDraw.Draw(fold).polygon(
+        [pt(x, y) for x, y in (
+            (78, 25), (105, 52), (86, 51), (83, 50.5), (80.5, 49),
+            (79, 46.5), (78.5, 43),
+        )], fill=255
+    )
+    fold = ImageChops.multiply(front, fold)
+    fold_shadow = ImageChops.offset(fold, 0, SCALE).filter(ImageFilter.GaussianBlur(SCALE))
+    artwork.paste("#399C8B", mask=ImageChops.multiply(front, fold_shadow))
+    artwork.paste(gradient("#F3FFF8", "#D1FFEB"), mask=fold)
+
+    # Rounded terminals keep the mark open and readable in the 16 px frame.
+    draw = ImageDraw.Draw(artwork)
+    check = [(49, 68.5), (61.5, 81), (87.5, 57.5)]
+    stroke = 9
+    draw.line([pt(*p) for p in check], width=stroke * SCALE, fill="#10494B", joint="curve")
+    radius = stroke / 2
+    for x, y in check:
+        draw.ellipse([pt(x - radius, y - radius), pt(x + radius, y + radius)], fill="#10494B")
+
+    artwork.putalpha(tile)
+    return artwork
+
+
+def main():
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    artwork = draw_icon()
+    for size in (32, 64, 128, 256, 1024):
+        frame = artwork.resize((size, size), Image.Resampling.LANCZOS)
+        frame.save(ASSETS / f"aedt_builder_approver_{size}.png", optimize=True)
+    artwork.save(
+        ASSETS / "aedt_builder_approver.ico", sizes=[(s, s) for s in ICO_SIZES],
     )
 
-# small amber status dot
-draw.ellipse([S * 0.68, S * 0.69, S * 0.76, S * 0.77], fill=(245, 158, 11, 255))
-draw.ellipse([S * 0.68, S * 0.69, S * 0.76, S * 0.77], outline=(255, 255, 255, 120), width=6)
 
-# export
-big = img.resize((1024, 1024), Image.LANCZOS)
-big.save(OUT / "aedt_builder_approver_1024.png")
-for size in (256, 128, 64, 32):
-    big.resize((size, size), Image.LANCZOS).save(OUT / f"aedt_builder_approver_{size}.png")
-big.resize((256, 256), Image.LANCZOS).save(
-    OUT / "aedt_builder_approver.ico",
-    sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-)
-print("wrote", OUT)
+if __name__ == "__main__":
+    main()
