@@ -8,7 +8,7 @@
 - Show each skipped request's reasons in the approval inbox, where it remains
   available for manual review.
 
-## 1.8.0 - 2026-12-03
+## 1.8.1 - 2026-12-03
 
 - **Desktop approval inbox.** Resize columns and the detail pane to read and copy
   long request reasons. The redesigned Windows app includes a new icon and shows

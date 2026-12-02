@@ -238,7 +238,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.0)
+## Enforcement boundary (v1.8.1)
 
 Guard-launched AEDT sessions are recorded and only those sessions can be attached through
 the guard. `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
