@@ -183,6 +183,122 @@ def test_mcp_tool_success_path_uses_unique_copy_and_cleans_work(tmp_path: Path, 
     assert result["requested_project"] == str(project.resolve())
 
 
+def test_mcp_tool_keep_work_preserves_solved_workcopy(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    import mcp_server
+
+    entry = _entry(tmp_path)
+    allowlist = tmp_path / "builders.json"
+    allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
+    monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    monkeypatch.setenv("AEDT_GUARD_REQUIRE_PHYSICS_CONTRACT", "0")
+    project = tmp_path / "source.aedt"
+    project.write_text("{}", encoding="utf-8")
+    outdir = tmp_path / "artifacts"
+    outdir.mkdir()
+
+    async def fake_worker_call(command, **kwargs):
+        return {"executed": True, "result": {}}
+
+    monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
+    result = asyncio.run(
+        mcp_server.run_approved_builder(
+            builder_id="demo",
+            project_path=str(project),
+            outdir=str(outdir),
+            params={"theta_deg": 20, "family": "A"},
+            pid=1234,
+            keep_work=True,
+        )
+    )
+    assert result["work_retained"] is True
+    retained = Path(result["work_dir"])
+    assert retained.is_dir()
+    assert Path(result["working_project"]).is_file()
+
+
+def test_mcp_tool_requires_physics_contract_when_gate_enabled(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    import mcp_server
+
+    entry = _entry(tmp_path)
+    allowlist = tmp_path / "builders.json"
+    allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
+    monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    monkeypatch.setenv("AEDT_GUARD_REQUIRE_PHYSICS_CONTRACT", "1")
+    project = tmp_path / "source.aedt"
+    project.write_text("{}", encoding="utf-8")
+    outdir = tmp_path / "artifacts"
+    outdir.mkdir()
+    called = {"worker": False}
+
+    async def fake_worker_call(command, **kwargs):
+        called["worker"] = True
+        return {"executed": True, "result": {}}
+
+    monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
+    result = asyncio.run(
+        mcp_server.run_approved_builder(
+            builder_id="demo",
+            project_path=str(project),
+            outdir=str(outdir),
+            params={"theta_deg": 20, "family": "A"},
+            pid=1234,
+        )
+    )
+    assert result["refused"] is True
+    assert result["status"] == "physics_contract_required"
+    assert result["reason_code"] == "PHYSICS_CONTRACT_REQUIRED"
+    assert called["worker"] is False
+
+
+def test_mcp_tool_timeout_keeps_session_alive(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    import mcp_server
+
+    entry = _entry(tmp_path)
+    allowlist = tmp_path / "builders.json"
+    allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
+    monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    project = tmp_path / "source.aedt"
+    project.write_text("{}", encoding="utf-8")
+    outdir = tmp_path / "artifacts"
+    outdir.mkdir()
+    state = {"disconnected": False}
+
+    async def fake_launch_aedt(**kwargs):
+        return {"pid": 4321, "port": 50051, "managed": True}
+
+    async def fake_worker_call(command, **kwargs):
+        raise TimeoutError("simulated long solver")
+
+    async def fake_disconnect(**kwargs):
+        state["disconnected"] = True
+        return {"disconnected": True}
+
+    monkeypatch.setattr(mcp_server, "launch_aedt", fake_launch_aedt)
+    monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
+    monkeypatch.setattr(mcp_server, "disconnect_from_aedt", fake_disconnect)
+    result = asyncio.run(
+        mcp_server.run_approved_builder(
+            builder_id="demo",
+            project_path=str(project),
+            outdir=str(outdir),
+            params={"theta_deg": 20, "family": "A"},
+            timeout=1.0,
+        )
+    )
+    assert result["status"] == "timeout"
+    assert result["timed_out"] is True
+    assert result["session_retained"] is True
+    assert result["pid"] == 4321
+    assert state["disconnected"] is False
+    assert result["working_project"]
+
+
 def test_mcp_tool_refusal_is_audited(tmp_path: Path, monkeypatch):
     import asyncio
 

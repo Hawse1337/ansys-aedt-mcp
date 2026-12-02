@@ -712,6 +712,7 @@ async def run_approved_builder(
     pid: int | None = None,
     port: int | None = None,
     timeout: float | None = None,
+    keep_work: bool = False,
     *,
     campaign_id: str | None = None,
     campaign_dir: str | None = None,
@@ -751,6 +752,12 @@ async def run_approved_builder(
         validate_params,
         validate_project,
     )
+    from aedt_guard.physics_gate import (
+        PhysicsGateError,
+        check_for_run,
+        find_contract,
+        requirement as physics_requirement,
+    )
 
     started = time.time()
     audit_args = {"builder_id": builder_id, "params": params or {}, "outdir": outdir}
@@ -779,6 +786,8 @@ async def run_approved_builder(
     request = {"builder_id": builder_id, "project_path": project_path, "params": params or {},
                "outdir": outdir, "pid": pid, "port": port}
     project_digest = None
+    physics_contract = None
+    physics_meta: dict[str, Any] = {"required": False, "reason": "not checked"}
     try:
         allowlist = load_allowlist()
         entry = get_builder(allowlist, builder_id)
@@ -790,6 +799,45 @@ async def run_approved_builder(
         project_digest = target_digest(entry, final_project, (params or {}).get("design"))
         request.update(project_path=final_project, outdir=final_outdir, project_sha256=project_digest)
         cleaned = validate_params(entry, params)
+        physics_contract, physics_meta = check_for_run(
+            final_outdir,
+            builder_id=builder_id,
+            design=cleaned.get("design") if isinstance(cleaned.get("design"), str) else None,
+            project_sha256=project_digest,
+        )
+        request["physics_contract"] = physics_meta
+    except PhysicsGateError as exc:
+        reason = str(exc)
+        contract_present = find_contract(final_outdir) is not None
+        gate_status = "physics_contract_invalid" if contract_present else "physics_contract_required"
+        gate_code = "PHYSICS_CONTRACT_INVALID" if contract_present else "PHYSICS_CONTRACT_REQUIRED"
+        physics_meta = {
+            "required": physics_requirement(builder_id)[0],
+            "reason": reason,
+            "contract_present": contract_present,
+        }
+        _audit_worker_call(
+            "run_approved_builder", pid=pid, port=port,
+            arguments=audit_args, outcome="refused",
+            detail=("physics contract gate refused: %s" % exc)[:500],
+        )
+        _record_provenance("refused", error=reason)
+        return {
+            "refused": True,
+            "executed": False,
+            "builder_id": builder_id,
+            "status": gate_status,
+            "reason_code": gate_code,
+            "reason": reason,
+            "physics_contract": physics_meta,
+            "next_step": (
+                "Create or repair <outdir>/physics_contract.json (or "
+                "<outdir>/../physics_contract.json) with schema_version, case_id, "
+                "band_ghz, mechanisms, predictions, invariants, and "
+                "falsification_tests before retrying the builder."
+            ),
+            "provenance": _record_provenance("refused", error=reason),
+        }
     except (BuilderError, ValueError, OSError) as exc:
         reason = str(exc)
         _audit_worker_call(
@@ -841,7 +889,8 @@ async def run_approved_builder(
 
     work_root = Path(final_outdir) / "_work"
     work_dir = None
-    retain_work = False
+    working_project = None
+    retain_work = bool(keep_work)
     launched: dict[str, Any] | None = None
     launched_pid: int | None = None
     try:
@@ -880,8 +929,11 @@ async def run_approved_builder(
         )
         result["builder"] = builder_id
         result["params"] = cleaned
+        result["physics_contract"] = physics_meta
         result["requested_project"] = final_project
         result["working_project"] = str(working_project)
+        result["work_retained"] = bool(retain_work)
+        result["work_dir"] = str(work_dir) if retain_work else None
         if launched is not None:
             result["launched_session"] = {
                 "pid": launched.get("pid"),
@@ -906,6 +958,24 @@ async def run_approved_builder(
             except OSError:
                 continue
         result["artifacts"] = artifacts[:100]
+        # The working copy is removed on success (the source project must stay
+        # untouched), but the solver profile is small and is the only record of
+        # adaptive convergence / memory. Keep a copy outside _work so a run's
+        # cost evidence survives the cleanup.
+        preserved_profiles: list[str] = []
+        try:
+            profile_dir = Path(final_outdir) / "_profiles"
+            for profile in Path(work_dir).rglob("*.profile"):
+                if not profile.is_file():
+                    continue
+                relative = profile.relative_to(Path(work_dir))
+                target_profile = profile_dir / relative
+                target_profile.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(profile, target_profile)
+                preserved_profiles.append(str(target_profile))
+        except OSError:
+            preserved_profiles = []
+        result["preserved_profiles"] = preserved_profiles
         if not artifacts:
             result["artifact_warning"] = "no new artifact appeared under outdir during the run"
         result["provenance"] = _record_provenance(
@@ -924,6 +994,48 @@ async def run_approved_builder(
             detail="builder cancelled by client; working copy retained for the running worker",
         )
         raise
+    except TimeoutError as exc:
+        # A client/tool timeout is not proof that the solver stopped.  Closing the
+        # desktop here aborted long builds that were still running and forced the
+        # caller to launch a fresh session on retry.  Keep both the working copy
+        # and the managed session so the caller can inspect artifacts or poll it.
+        retain_work = True
+        _record_provenance("timeout", error="%s: %s" % (type(exc).__name__, exc))
+        _audit_worker_call(
+            "run_approved_builder", pid=pid, port=port,
+            arguments=audit_args, outcome="timeout",
+            detail=("builder call timed out; worker/session retained: %s: %s"
+                    % (type(exc).__name__, exc))[:500],
+        )
+        artifacts = []
+        try:
+            for path in Path(final_outdir).rglob("*"):
+                if path == work_dir or (work_dir is not None and work_dir in path.parents):
+                    continue
+                if path.is_file() and path.stat().st_mtime >= started - 2:
+                    artifacts.append(str(path))
+        except OSError:
+            pass
+        return {
+            "builder_id": builder_id,
+            "executed": False,
+            "status": "timeout",
+            "timed_out": True,
+            "session_retained": True,
+            "work_retained": True,
+            "pid": pid,
+            "port": port,
+            "outdir": final_outdir,
+            "working_project": str(working_project) if working_project else None,
+            "artifacts": artifacts[:100],
+            "message": (
+                "The builder call exceeded its client timeout. The worker/AEDT "
+                "session was kept alive; do not launch another session. Wait for "
+                "the pending request to settle, then inspect artifacts or query "
+                "get_analysis_status with this pid/port."
+            ),
+            "provenance": _record_provenance("timeout", error=str(exc)),
+        }
     except Exception as exc:  # noqa: BLE001 - report + cleanup
         if isinstance(exc, TimeoutError):
             retain_work = True
