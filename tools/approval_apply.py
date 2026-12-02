@@ -152,11 +152,17 @@ def merge_schema(
     return merged, changes, errors
 
 
-def commit_entry(allowlist_path, builder_id, previous, updated):
+def commit_entry(allowlist_path, builder_id, previous, updated, *, registration_scope=None):
     """Replace one entry after checking that the reviewed entry is still current."""
     path = Path(allowlist_path)
     with file_lock(path.with_name(path.name + ".lock")):
         data = load_allowlist(path)
+        if registration_scope is not None:
+            scope_id, reviewed_entry = registration_scope
+            if data["builders"].get(scope_id) != reviewed_entry:
+                raise ApprovalApplyError("已有输出目录或项目授权已变更，请重新审核")
+            if any(key.casefold() == builder_id.casefold() for key in data["builders"]):
+                raise ApprovalApplyError("此 Builder 名称已注册")
         if data["builders"].get(builder_id) != previous:
             raise ApprovalApplyError("builder entry changed since review; refresh before approving")
         if previous:
@@ -183,6 +189,7 @@ def commit_manual_entry(allowlist_path, builder_id, expected_entry, updated_entr
         "decided_at": _now(),
     })
     updated = {**updated_entry, "approval": record}
+    updated.pop("auto_registration_policy", None)
     commit_entry(allowlist_path, builder_id, expected_entry, updated)
     recover_manual_history(updated)
 
@@ -219,6 +226,7 @@ def apply_request(
     auto_approved: bool = False,
     expected_entry: dict | None = None,
     expected_params: dict | None = None,
+    registration_scope: tuple[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Approve one request atomically; never called by the guard itself."""
     if str(request.get("status") or "") != "pending":
@@ -237,7 +245,8 @@ def apply_request(
         raise ApprovalApplyError("request is no longer pending; refresh the inbox") from exc
     if pending.get("status") != "pending" or any(
         pending.get(key) != request.get(key) for key in ("request_id", "builder_id", "candidate",
-            "candidate_sha256", "old_approved_sha256", "new_params", "new_enum_values")
+            "candidate_sha256", "old_approved_sha256", "new_params", "new_enum_values",
+            "request_type", "new_builder")
     ):
         raise ApprovalApplyError("pending request has changed; refresh the inbox")
     request = pending
@@ -252,6 +261,8 @@ def apply_request(
             raise ApprovalApplyError("builder %r is already registered" % builder_id)
         if expected_entry is not None:
             raise ApprovalApplyError("new-builder request must not have an existing entry")
+        if auto_approved and registration_scope is None:
+            raise ApprovalApplyError("首次自动注册需要已有的人工授权范围")
         meta = request.get("new_builder")
         if not isinstance(meta, dict):
             raise ApprovalApplyError("new-builder request has no entry metadata")
@@ -290,7 +301,10 @@ def apply_request(
         }
         if meta.get("targets"):
             new_entry["targets"] = list(meta["targets"])
-        commit_entry(allowlist_path, builder_id, None, new_entry)
+        if auto_approved:
+            from registration_policy import POLICY
+            new_entry["auto_registration_policy"] = POLICY
+        commit_entry(allowlist_path, builder_id, None, new_entry, registration_scope=registration_scope)
         archived = dict(request)
         archived.update({
             "status": "approved",
@@ -315,6 +329,7 @@ def apply_request(
             "approved_at": approved_at,
             "schema_added": changes,
             "new_builder": True,
+            "auto_approved": bool(auto_approved),
         }
     if not isinstance(entry, dict):
         raise ApprovalApplyError("unknown builder %r" % builder_id)
@@ -336,6 +351,8 @@ def apply_request(
     entry["script"] = str(target.resolve())
     entry["sha256"] = digest
     entry["params"] = merged
+    if not auto_approved:
+        entry.pop("auto_registration_policy", None)
     meta = dict(request)
     meta.update(
         {

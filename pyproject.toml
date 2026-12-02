@@ -20,6 +20,7 @@ packages = ["aedt_guard"]
 py-modules = [
     "guard_file_lock",
     "guard_approval_records",
+    "guard_builder_preflight",
     "aedt_target",
     "aedt_installation",
     "aedt_guidelines",

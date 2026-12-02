@@ -112,6 +112,38 @@ def test_backend_runs_approved_builder_without_arbitrary_code_gate(tmp_path: Pat
     assert result["result"]["port"] == 5555
     assert result["result"]["theta"] == 20.0
     assert str(project) in result["result"]["project"]
+    assert "evidence_kind" not in result
+
+
+def test_backend_keeps_numerical_plan_separate_from_builder_artifacts(tmp_path, monkeypatch):
+    entry = _entry(
+        tmp_path,
+        "def run(port=None, project=None, outdir=None, theta_deg=0, family=None):\n"
+        "    return {'metrics': {'angle': theta_deg}, 'saved': None}\n",
+    )
+    entry["auto_registration_policy"] = "numerical-plan-v1"
+    allowlist = tmp_path / "builders.json"
+    allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
+    monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    project = tmp_path / "source.aedt"
+    project.write_text("{}", encoding="utf-8")
+    outdir = tmp_path / "artifacts"
+    outdir.mkdir()
+    result = OfficialCapabilities()._run_approved_builder(
+        SimpleNamespace(port=5555),
+        AedtTarget(kind="port", value=5555),
+        {
+            "builder_id": "demo",
+            "params": {"theta_deg": 20, "family": "A"},
+            "project_path": str(project),
+            "outdir": str(outdir),
+        },
+        {},
+    )
+    assert result["executed"] is True
+    assert result["evidence_kind"] == "computed_plan"
+    assert result["result"] == {"numerical_plan": {"metrics": {"angle": 20.0}, "saved": None}}
+    assert "metrics" not in result and "saved" not in result
 
 
 def test_mcp_tool_refuses_when_hash_changed(tmp_path: Path, monkeypatch):

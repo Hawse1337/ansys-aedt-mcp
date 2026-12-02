@@ -74,15 +74,17 @@ request_builder_approval(
     reason="independent coax coupon validation",
     new_params=[...],                       # complete run() parameter schema
     output_roots=[r"C:\...\outputs"],
-    targets=[{"path": r"C:\...\CoaxCoupon.aedt", "sha256": "..."}],  # optional
+    targets=[{"project_path": r"C:\...\CoaxCoupon.aedt", "design": "Coupon"}],  # optional
     tested=["py_compile OK"],
 )
 ```
 
-The operator approves the capability in the GUI; only then is the allowlist
-entry created. The request does not execute the candidate and never edits the
-allowlist itself. `targets` can pin the blank template and its hash; the
-operator is still responsible for providing a usable template.
+Submitting a request records the candidate for review. The desktop approver
+registers the builder after manual approval or when an operator-enabled
+[low-risk scan](BUILDERS.md#low-risk-automatic-approval) accepts the registration.
+The request stays pending if any of the automatic checks require manual review.
+Use `targets` to pin the project and design, and `project_sha256` to pin the
+template contents when needed.
 
 ## 3. Wait once; do not poll in a loop
 

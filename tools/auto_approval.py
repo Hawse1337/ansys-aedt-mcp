@@ -20,11 +20,19 @@ from __future__ import annotations
 import ast
 import difflib
 import hashlib
+import tempfile
+import sys
 from pathlib import Path
 from typing import Any
 
 from approval_apply import ApprovalApplyError, apply_request, load_allowlist, merge_schema
 from approval_inbox import list_pending
+from registration_policy import ManualReview, PlanChecker, registration_scope
+try:
+    from guard_builder_preflight import preflight_candidate
+except ModuleNotFoundError:  # Source GUI launched from outside an older editable install.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from guard_builder_preflight import preflight_candidate
 
 _DANGEROUS_NAMES = {
     "eval", "exec", "compile", "__import__", "open",
@@ -154,6 +162,38 @@ def low_risk(request: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, list
     return (not reasons), reasons
 
 
+def _review_plan(request, entry):
+    candidate = Path(request["candidate"])
+    if candidate.suffix.lower() != ".py" or not candidate.is_file():
+        raise ManualReview("候选文件必须是现有的 Python 脚本")
+    with candidate.open("rb") as handle:
+        content = handle.read(32_769)
+    if len(content) > 32_768:
+        raise ManualReview("候选文件超过 32 KiB，请人工审查")
+    if hashlib.sha256(content).hexdigest() != str(request["candidate_sha256"]).lower():
+        raise ManualReview("候选文件已变化，与申请摘要不符")
+    # Preflight and schema inference accept a filename. Give both the exact
+    # reviewed bytes, even if another process edits the candidate meanwhile.
+    with tempfile.TemporaryDirectory() as directory:
+        snapshot = Path(directory) / "candidate.py"
+        snapshot.write_bytes(content)
+        try:
+            report = preflight_candidate(snapshot, entry=entry or {}, request=request)
+        except ValueError as exc:
+            raise ManualReview("候选预检未通过：%s" % exc) from exc
+        if not report["ok"] or report["risk_level"] != "low":
+            raise ManualReview("预检发现需要人工审查的操作：" + "、".join(report["risk_findings"]))
+        params, _, errors = merge_schema(entry or {}, snapshot, request)
+        if errors:
+            raise ManualReview("参数表无效：" + "；".join(errors))
+        declared = set((entry or {}).get("params", {})) | {p["name"] for p in request.get("new_params", [])}
+        missing = sorted(set(params) - declared)
+        if missing:
+            raise ManualReview("以下参数需要显式申报：" + "、".join(missing))
+        PlanChecker(params).check(content)
+    return params
+
+
 def auto_approve_pending(
     *,
     allowlist_path: str | Path,
@@ -166,20 +206,28 @@ def auto_approve_pending(
     approved: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for request in list_pending():
-        builder_id = str(request.get("builder_id") or "")
-        entry = builders.get(builder_id)
-        if not isinstance(entry, dict):
-            skipped.append({"request_id": request.get("request_id"), "reasons": ["unknown builder"]})
-            continue
-        safe, reasons = low_risk(request, entry)
-        if not safe:
-            skipped.append({
-                "request_id": request.get("request_id"),
-                "builder_id": builder_id,
-                "reasons": reasons,
-            })
-            continue
+        identity = {key: request.get(key) for key in ("request_id", "builder_id", "candidate_sha256", "_mtime")}
         try:
+            builder_id = request["builder_id"]
+            if not isinstance(builder_id, str):
+                raise ManualReview("Builder 名称无效")
+            entry = builders.get(builder_id)
+            scope = None
+            params = None
+            if request.get("request_type") == "new_builder":
+                scope = registration_scope(builders, request)
+                params = _review_plan(request, None)
+            else:
+                if not isinstance(entry, dict):
+                    raise ManualReview("unknown builder")
+                if (request.get("request_type") or "builder_change") not in ("builder_change", "schema_only"):
+                    raise ManualReview("请求类型未知，请人工审查")
+                safe, reasons = low_risk(request, entry)
+                if not safe:
+                    skipped.append({**identity, "reasons": reasons})
+                    continue
+                if entry.get("auto_registration_policy"):
+                    params = _review_plan(request, entry)
             result = apply_request(
                 request,
                 allowlist_path=allowlist_path,
@@ -188,13 +236,14 @@ def auto_approve_pending(
                 note="auto-approved low risk",
                 auto_approved=True,
                 expected_entry=entry,
+                expected_params=params,
+                registration_scope=scope,
             )
-        except ApprovalApplyError as exc:
-            skipped.append({
-                "request_id": request.get("request_id"),
-                "builder_id": builder_id,
-                "reasons": [str(exc)],
-            })
+        except (ApprovalApplyError, ManualReview) as exc:
+            skipped.append({**identity, "reasons": [str(exc)]})
+            continue
+        except (ValueError, TypeError, AttributeError, KeyError, OSError, SyntaxError, ArithmeticError, RuntimeError) as exc:
+            skipped.append({**identity, "reasons": ["无法核验这项申请：%s" % exc]})
             continue
         approved.append(result)
     return {"approved": approved, "skipped": skipped}

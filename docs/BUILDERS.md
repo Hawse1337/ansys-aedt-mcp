@@ -252,22 +252,25 @@ If the merged schema is invalid, approval is refused. This removes the old
 "hash approved but the parameter table was not updated" failure mode. The same merge/apply code is
 used by automatic approval.
 
-### Low-risk automatic approval (v1.4)
+### Low-risk automatic approval
 
-A checkbox in the GUI (`低风险自动批准`) is **off by default**. When enabled, the GUI scans pending
-requests every 5 seconds and auto-approves only when all checks pass:
+**低风险自动审批** is off by default. When enabled, the desktop approver checks
+pending requests every five seconds. It verifies the candidate's hash and validates
+its code and parameter schema before applying an automatic decision.
 
-- candidate hash matches the request;
-- candidate compiles;
-- imports unchanged;
-- top-level function/class set unchanged;
-- no network / subprocess / eval/exec / destructive file calls;
-- small diff;
-- schema can be merged and validated.
+- **Existing builders** are checked against the approved revision. The scan
+  checks the diff size, imports, top-level definitions and risky operations.
+- **New builders** must pass the first-registration checks. The scan accepts a
+  restricted set of statically checkable numerical or geometry-planning scripts
+  and requires one existing operator authorization to cover the requested
+  output directories and project targets. The stricter script checks also
+  apply to later automatic updates until an operator manually approves the
+  builder. The worker reports a plan's computed data under
+  `result.numerical_plan` with `evidence_kind="computed_plan"`.
 
-Everything else remains pending for manual review. Auto-approval is a same-user integrity control,
-not an OS sandbox; the operator opts in explicitly and can turn it off while sitting at the
-computer.
+Requests that need further review remain pending. Select one and look under
+**未自动通过的原因** to see why it was skipped. Automatic approvals appear in the
+history as **自动通过**.
 
 ## GUI v11: registered Windows notifications
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Check first-time Builder registrations when low-risk automatic approval is
+  enabled. Numerical and geometry-planning scripts can qualify within an
+  existing operator-authorized scope.
+- Show each skipped request's reasons in the approval inbox, where it remains
+  available for manual review.
+
 ## 1.8.0 - 2026-12-03
 
 - **Desktop approval inbox.** Resize columns and the detail pane to read and copy

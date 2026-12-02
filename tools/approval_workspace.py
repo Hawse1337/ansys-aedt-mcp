@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import re
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -28,6 +29,57 @@ TYPES = {
     "schema_only": "参数变更",
 }
 ENDED = {"superseded": "已被后续申请取代", "expired": "已过期", "cancelled": "已取消"}
+
+_AUTO_REASONS = {
+    "unknown builder": "批准清单中没有这个 Builder。",
+    "candidate file missing": "找不到候选脚本。",
+    "approved script missing": "找不到清单中已批准的脚本，无法比较改动。",
+    "approved script differs from the allowlist": "已批准脚本的 SHA-256 与清单不一致。",
+    "candidate changed after request": "候选脚本已变更，SHA-256 与提交申请时不一致。",
+    "candidate changed after the request was created": "候选脚本已变更，SHA-256 与提交申请时不一致。",
+    "candidate changed since review": "候选脚本在检查后发生了变化。",
+    "top-level function set changed": "脚本新增、删除或重命名了顶层函数。",
+    "top-level class set changed": "脚本新增、删除或重命名了顶层类。",
+    "parameter schema changed since review": "参数定义在检查后发生了变化。",
+    "approved builder changed since this request": "已批准的 Builder 在申请提交后发生了变化。",
+    "builder entry changed since review": "清单中的 Builder 在检查后发生了变化。",
+    "builder entry changed since review; refresh before approving": "清单中的 Builder 在检查后发生了变化，请刷新后重新审查。",
+    "request is not pending": "此申请已结束。",
+    "request is no longer pending; refresh the inbox": "此申请已结束，请刷新待审批列表。",
+    "pending request has changed; refresh the inbox": "此申请在检查后发生了变化，请刷新待审批列表。",
+    "request has no valid candidate/builder": "申请缺少有效的候选脚本或 Builder 标识。",
+    "new-builder request must not have an existing entry": "所申请的 Builder 已经注册。",
+    "new-builder request has no entry metadata": "首次注册缺少入口定义。",
+    "new-builder request needs absolute output_roots": "首次注册需要填写输出目录的绝对路径。",
+    "allowlist must contain a builders object": "批准清单缺少有效的 builders 对象。",
+}
+_AUTO_REASON_PREFIXES = {
+    "new imports": "脚本引入了新的模块",
+    "dangerous calls/attributes": "发现需要人工确认的调用或属性",
+    "schema invalid": "参数定义未通过校验",
+    "schema is not valid": "参数定义未通过校验",
+    "cannot read allowlist": "无法读取批准清单",
+    "candidate does not compile": "候选脚本编译失败",
+    "AST parse failed": "无法解析脚本语法",
+}
+
+
+def describe_auto_reason(reason: str) -> str:
+    """Translate known policy messages while retaining evidence like module or file names."""
+    if reason in _AUTO_REASONS:
+        return _AUTO_REASONS[reason]
+    code, separator, detail = reason.partition(": ")
+    if separator and code in _AUTO_REASON_PREFIXES:
+        return f"{_AUTO_REASON_PREFIXES[code]}：{detail}"
+    lines = re.fullmatch(r"diff too large: (\d+) changed lines", reason)
+    if lines:
+        return f"改动超出自动审批范围，合计增删 {lines[1]} 行。"
+    registered = re.fullmatch(r"builder (.+) is already registered", reason)
+    if registered:
+        return f"Builder {registered[1]} 已经注册。"
+    if reason.startswith("unknown builder "):
+        return "批准清单中没有这个 Builder：" + reason.removeprefix("unknown builder ")
+    return reason
 
 
 def apply_modern_style(root: tk.Tk) -> None:
@@ -118,11 +170,12 @@ def display_time(value: str) -> str:
 
 class RequestPane(ttk.Frame):
     """Split queue and detail reader. Tk handles both sash and column dragging."""
-    def __init__(self, parent, *, history, refresh, review, reject, remove):
+    def __init__(self, parent, *, history, refresh, review, reject, remove, auto_check):
         super().__init__(parent, padding=(14, 10, 14, 12))
         self.history = history
         self.rows = {}
         self.review, self.reject, self.remove = review, reject, remove
+        self.auto_check = auto_check
         toolbar = ttk.Frame(self)
         toolbar.pack(fill="x", pady=(0, 9))
         self.count = ttk.Label(toolbar, font=(FONT, 13, "bold"))
@@ -202,6 +255,7 @@ class RequestPane(ttk.Frame):
         self.details.configure(yscrollcommand=scroll.set)
         self.details.pack(side="left", fill="both", expand=True)
         self.details.tag_configure("label", font=(FONT, 9, "bold"), foreground=TEAL, spacing3=3)
+        self.details.tag_configure("auto", font=(FONT, 10, "bold"), foreground="#805316", spacing3=3)
         self.details.tag_configure("meta", font=(FONT, 9), foreground=MUTED)
         self.update_rows([])
 
@@ -256,9 +310,10 @@ class RequestPane(ttk.Frame):
         self.primary.state(["!disabled"] if pending else ["disabled"])
         can_change = bool(row and (not pending if self.history else pending))
         self.secondary.state(["!disabled"] if can_change else ["disabled"])
-        if row == getattr(self, "_rendered", object()):
+        diagnostic = self.auto_check(row) if pending else None
+        if (row, diagnostic) == getattr(self, "_rendered", object()):
             return
-        self._rendered = row
+        self._rendered = (row, diagnostic)
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
         self.badge.pack_forget()
@@ -267,6 +322,10 @@ class RequestPane(ttk.Frame):
             fg, bg = STATUS_COLORS.get(label, (MUTED, SOFT))
             self.badge.configure(text=label, bg=bg, fg=fg)
             self.badge.pack(side="left", padx=10)
+            if diagnostic:
+                heading, explanation = diagnostic
+                self.details.insert("end", heading + "\n", "auto")
+                self.details.insert("end", explanation + "\n\n")
             self.details.insert("end", "申请原因\n", "label")
             self.details.insert("end", str(row.get("reason") or "申请人未填写原因。"))
             note = row.get("decision_note") or row.get("note") or ENDED.get(row.get("status"))

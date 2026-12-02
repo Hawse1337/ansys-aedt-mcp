@@ -90,8 +90,9 @@ The guard computes the candidate SHA-256, reads the old approved hash, writes
 `approval_requests/pending/<request_id>.json`, writes the candidate sidecar, and returns the
 request id. `run_approved_builder` returns `approval_required` with `next_tool` and a minimal
 template when it detects a hash/schema mismatch. Open a request in the desktop approver to review
-the candidate and approve or reject it. When an operator enables low-risk automatic approval,
-its decisions also appear in the approval history.
+the candidate and approve or reject it. When enabled, the low-risk scan also checks new
+registrations and explains skipped requests in the detail pane. Automatic decisions appear
+in the approval history.
 See [docs/AI_BUILDER_APPROVAL_REQUEST.md](docs/AI_BUILDER_APPROVAL_REQUEST.md) and
 [docs/BUILDERS.md](docs/BUILDERS.md).
 
@@ -360,7 +361,8 @@ Resources `aedt://status` and `aedt://agent-instructions` never attach implicitl
 - `approval_budget_per_day` is an optional hard cap. `approval_churn` warns on repeated incremental
   requests; `approval_churn_limit` is an optional hard cap (see `docs/APPROVAL_POLICY.md`).
 - First registration of a brand-new builder uses `request_type="new_builder"`, complete `new_params`,
-  absolute `output_roots` and optional `targets`; the operator GUI creates the entry after review.
+  absolute `output_roots` and optional `targets`. The desktop approver can register eligible requests
+  through [low-risk automatic approval](docs/BUILDERS.md#low-risk-automatic-approval).
 - `ff_step_deg` (or an equivalent native-sampling parameter) must be approved once; changing its
   value afterwards is a normal builder run, not a new approval.
 

@@ -492,6 +492,7 @@ def build_request(
             and existing.get("old_approved_sha256") == old_hash
             and (existing.get("new_params") or []) == preflight_request["new_params"]
             and (existing.get("new_enum_values") or {}) == preflight_request["new_enum_values"]
+            and existing.get("new_builder") == new_builder
             and same_candidate
         ):
             return existing, Path(str(existing["request_path"]))

@@ -32,7 +32,9 @@ from approval_apply import apply_request, commit_entry, commit_manual_entry, mer
 from approval_watch import ApprovalWatcher
 from approver_version import VERSION
 from approver_profile import DEFAULT_GUARD as GUARD_DIR, desktop_paths
-from approval_workspace import BG, CARD, FONT, LINE, MUTED, NAVY, TEAL, TEXT, RequestPane, apply_modern_style
+from approval_workspace import (
+    BG, CARD, FONT, LINE, MUTED, NAVY, TEAL, TEXT, RequestPane, apply_modern_style, describe_auto_reason,
+)
 from auto_approval import auto_approve_pending
 from builder_schema import detect_candidate_schema, detect_suggestions
 from notify import windows_toast
@@ -156,6 +158,8 @@ class ApproverApp:
             value=bool(self.ui_config.get("auto_approve_low_risk", False))
         )
         self.auto_approval_status_var = tk.StringVar(value="")
+        self._auto_skips: dict[tuple, tuple[str, ...]] = {}
+        self._auto_scan_error = ""
         self._watch_candidate = ""
         self.pending_requests: list[dict] = []
         self._active_request: dict | None = None
@@ -175,7 +179,8 @@ class ApproverApp:
         self.pages = ttk.Notebook(root)
         self.pages.pack(fill="both", expand=True, padx=14, pady=(10, 12))
         pane_options = dict(refresh=self._refresh_pending_requests, review=self._load_request,
-                            reject=self._reject_request, remove=self._delete_history)
+                            reject=self._reject_request, remove=self._delete_history,
+                            auto_check=self._auto_diagnostic)
         self.inbox_view = RequestPane(self.pages, history=False, **pane_options)
         self.history_view = RequestPane(self.pages, history=True, **pane_options)
         self.editor = ttk.Frame(self.pages, padding=10)
@@ -362,6 +367,21 @@ class ApproverApp:
             save_ui_config(self.ui_config_path, data)
 
     # ---- low-risk auto approval --------------------------------------
+    def _auto_scan_key(self, row: dict) -> tuple:
+        return (self.allowlist_path, row.get("request_id"), row.get("candidate_sha256"), row.get("_mtime"))
+
+    def _auto_diagnostic(self, row: dict) -> tuple[str, str]:
+        enabled = self.auto_approval_var.get()
+        if enabled and self._auto_scan_error:
+            return "本轮自动检查未完成", self._auto_scan_error
+        reasons = self._auto_skips.get(self._auto_scan_key(row))
+        if reasons:
+            heading = "未自动通过的原因" if enabled else "上次未自动通过的原因（自动审批已关闭）"
+            return heading, "\n".join("• " + reason for reason in reasons)
+        if enabled:
+            return "自动审批检查", "等待下一轮检查。"
+        return "自动审批已关闭", "可手动审查；开启低风险自动审批后将检查此申请。"
+
     def _update_auto_approval_status(self) -> None:
         if self.auto_approval_var.get():
             self.auto_approval_status_var.set("每 5 秒检查")
@@ -372,23 +392,25 @@ class ApproverApp:
         if self.auto_approval_var.get():
             ok = messagebox.askyesno(
                 "开启低风险自动批准？",
-                "开启后，GUI 会在后台每 5 秒检查待审批请求，并自动批准同时满足以下条件的候选：\n\n"
-                "  • 候选文件 hash 与请求一致；\n"
-                "  • 可编译；\n"
-                "  • 没有新增 import；\n"
-                "  • 顶层函数/类集合不变；\n"
-                "  • 没有网络、子进程、eval/exec、文件删除/写入等危险调用；\n"
-                "  • diff 较小；\n"
-                "  • 参数表可安全自动补全。\n\n"
-                "其余请求仍会保持 pending。\n\n"
-                "这是同用户完整性控制，不是 OS 沙箱；离开电脑时请确认接受该风险。",
+                "开启后，每 5 秒检查一次待审批申请。符合条件的候选会自动写入批准清单。\n\n"
+                "已有 Builder 更新：核对脚本摘要、编译、改动规模和参数定义，检查新增导入、"
+                "顶层函数或类的变化以及危险调用。\n\n"
+                "首次注册：单独检查候选摘要、预检、注册信息及允许的输出目录；只接受可验证的"
+                "简单计算或几何规划脚本。自动注册的 Builder 后续更新也要通过相应的严格检查。"
+                "涉及文件、系统或求解器操作的首次注册需手动审查。\n\n"
+                "未自动通过的申请会保留在待审批列表，具体原因显示在申请详情中。"
+                "这些检查依赖当前账户下的文件完整性，请只为可信来源开启。",
             )
             if not ok:
                 self.auto_approval_var.set(False)
+            else:
+                self._auto_skips.clear()
+                self._auto_scan_error = ""
         else:
             self._log("[auto-approve] 已关闭低风险自动批准")
         self._update_auto_approval_status()
         self._save_ui_state()
+        self._refresh_pending_requests()
 
     def _tick_auto_approval(self) -> None:
         if self.auto_approval_var.get():
@@ -399,6 +421,17 @@ class ApproverApp:
                     approved_dir=self.approved_dir,
                     decided_by="auto-low-risk",
                 )
+                pending_by_id = {row["request_id"]: row for row in self.pending_requests}
+                skips = {}
+                for item in report.get("skipped", []):
+                    # Older backends omit the revision. Use the last displayed request
+                    # in that case; a changed file will be evaluated on the next tick.
+                    checked = item if "_mtime" in item else pending_by_id.get(item.get("request_id"))
+                    if checked is not None:
+                        reasons = tuple(describe_auto_reason(r) for r in item.get("reasons", []))
+                        skips[self._auto_scan_key(checked)] = reasons or ("本次检查未返回具体原因。",)
+                self._auto_skips = skips
+                self._auto_scan_error = ""
                 approved = report.get("approved") or []
                 for item in approved:
                     self._log(
@@ -414,10 +447,14 @@ class ApproverApp:
                         "%s：%s" % (item.get("builder_id"), item.get("request_id", "")[:12]),
                     )
                 if approved:
-                    self._refresh_pending_requests()
                     self.refresh()
             except Exception as exc:  # noqa: BLE001 - auto approval must never kill the UI
-                self._log("[auto-approve] error: %r" % (exc,))
+                error = describe_auto_reason(str(exc) or type(exc).__name__)
+                if self._auto_scan_error != error:
+                    self._log("[auto-approve] 检查未完成：%s" % error)
+                self._auto_scan_error = error
+                self._auto_skips.clear()
+            self._refresh_pending_requests(reconciled=True)
         try:
             self.root.after(5000, self._tick_auto_approval)
         except tk.TclError:
@@ -455,10 +492,13 @@ class ApproverApp:
         if self.pages.select() != str(self.editor):
             self._refresh_pending_requests()
 
-    def _refresh_pending_requests(self) -> None:
+    def _refresh_pending_requests(self, *, reconciled: bool = False) -> None:
         try:
-            reconcile_approval_requests(self.allowlist_path)
+            if not reconciled:
+                reconcile_approval_requests(self.allowlist_path)
             self.pending_requests = list_pending_requests()
+            live_keys = {self._auto_scan_key(row) for row in self.pending_requests}
+            self._auto_skips = {key: value for key, value in self._auto_skips.items() if key in live_keys}
             self.inbox_view.update_rows(self.pending_requests)
             self.pages.tab(self.inbox_view, text="待审批  %d" % len(self.pending_requests))
             if self.pages.select() == str(self.history_view):
@@ -678,7 +718,6 @@ class ApproverApp:
         path = filedialog.askopenfilename(title="选择 builder allowlist", filetypes=[("JSON", "*.json"), ("All", "*.*")])
         if path:
             self.allowlist_var.set(path)
-            self.allowlist_path = Path(path)
             self.refresh()
 
     def browse_candidate(self) -> None:
@@ -713,7 +752,11 @@ class ApproverApp:
     # ---- state -------------------------------------------------------
     def refresh(self) -> None:
         try:
-            self.allowlist_path = Path(self.allowlist_var.get()).expanduser()
+            new_path = Path(self.allowlist_var.get()).expanduser()
+            if self.allowlist_path != new_path:
+                self._auto_skips.clear()
+                self._auto_scan_error = ""
+                self.allowlist_path = new_path
             self.data = load_allowlist(self.allowlist_path)
             ids = sorted(self.data.get("builders", {}))
             self.builder_combo["values"] = ids

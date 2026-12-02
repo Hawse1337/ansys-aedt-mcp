@@ -88,3 +88,70 @@ def test_checkbox_confirmation_and_selection_survive_refresh(desktop, monkeypatc
     assert inbox.selected_row()["request_id"] == request["request_id"]
     assert inbox.tree.cget("xscrollcommand") and inbox.tree.cget("yscrollcommand")
     assert str(inbox.split.cget("orient")) == "vertical"
+
+
+def test_auto_diagnostics_match_the_current_request_and_refresh_both_views(desktop, monkeypatch):
+    app, request = desktop
+    inbox, history = app.inbox_view, app.history_view
+    path = Path(inbox.selected_row()["request_path"])
+    other = {**request, "request_id": "other-request", "builder_id": "another-builder"}
+    path.with_name("other-request.json").write_text(json.dumps(other), encoding="utf-8")
+    app._refresh_pending_requests()
+    app.auto_approval_var.set(True)
+    app._refresh_pending_requests()
+    assert "等待下一轮检查" in inbox.details.get("1.0", "end")
+
+    submitted = inbox.rows[request["request_id"]]
+    skipped = {k: submitted[k] for k in ("request_id", "_mtime", "candidate_sha256")}
+    skipped["reasons"] = ["new imports: socket", "diff too large: 324 changed lines"]
+    report = {"skipped": [skipped], "approved": []}
+    monkeypatch.setattr(gui, "auto_approve_pending", lambda **kwargs: report)
+    app._tick_auto_approval()
+    shown = inbox.details.get("1.0", "end")
+    assert shown.index("未自动通过的原因") < shown.index("申请原因")
+    assert "新的模块：socket" in shown and "增删 324 行" in shown
+    assert request["reason"] in shown and inbox.selected_row() == submitted
+    assert "reasons" not in json.loads(path.read_text(encoding="utf-8"))
+    app.pages.select(history)
+    app.root.update()
+    history.tree.selection_set(request["request_id"])
+    app.root.update()
+    assert "新的模块：socket" in history.details.get("1.0", "end")
+    history.tree.selection_set(other["request_id"])
+    app.root.update()
+    assert "socket" not in history.details.get("1.0", "end")
+    assert "等待下一轮检查" in history.details.get("1.0", "end")
+
+    # An older scan (including one racing a same-ID replacement) may not
+    # annotate the replacement. A later empty scan clears previous diagnostics.
+    history.tree.selection_set(request["request_id"])
+    changed = {**request, "candidate_sha256": "0" * 64}
+    path.write_text(json.dumps(changed), encoding="utf-8")
+    app._tick_auto_approval()
+    assert "等待下一轮检查" in history.details.get("1.0", "end")
+    assert "socket" not in history.details.get("1.0", "end")
+    skipped.update({k: history.selected_row()[k] for k in ("_mtime", "candidate_sha256")})
+    skipped["reasons"] = ["首次注册的输出目录尚未获准。"]
+    app._tick_auto_approval()
+    assert skipped["reasons"][0] in history.details.get("1.0", "end")
+    app.auto_check.invoke()
+    assert "上次未自动通过的原因（自动审批已关闭）" in history.details.get("1.0", "end")
+    report["skipped"] = []
+    app.auto_approval_var.set(True)
+    app._tick_auto_approval()
+    assert skipped["reasons"][0] not in history.details.get("1.0", "end")
+
+
+def test_global_scan_failure_is_reported_once_and_recovers(desktop, monkeypatch):
+    app, _ = desktop
+    app.auto_approval_var.set(True)
+    def unavailable(**kwargs):
+        raise ValueError("cannot read allowlist: fixture.json")
+    monkeypatch.setattr(gui, "auto_approve_pending", unavailable)
+    app._tick_auto_approval()
+    app._tick_auto_approval()
+    assert "本轮自动检查未完成\n无法读取批准清单：fixture.json" in app.inbox_view.details.get("1.0", "end")
+    assert app.log.get("1.0", "end").count("无法读取批准清单：fixture.json") == 1
+    monkeypatch.setattr(gui, "auto_approve_pending", lambda **kwargs: {"approved": [], "skipped": []})
+    app._tick_auto_approval()
+    assert "本轮自动检查未完成" not in app.inbox_view.details.get("1.0", "end")

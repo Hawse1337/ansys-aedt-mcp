@@ -931,7 +931,7 @@ class OfficialCapabilities:
         except Exception:  # noqa: BLE001 - vendor quirks; active-project check still applies
             pass
 
-        return {
+        response = {
             "target": self._target(target),
             "builder_id": builder_id,
             "script": str(script),
@@ -943,6 +943,10 @@ class OfficialCapabilities:
             "stdout": stdout.getvalue(),
             "stderr": stderr.getvalue(),
         }
+        if entry.get("auto_registration_policy"):
+            response["result"] = {"numerical_plan": result}
+            response["evidence_kind"] = "computed_plan"
+        return response
 
     def _create_design(self, desktop, target, arguments, connection_kwargs):
         app_type = _required_text(arguments, "app_type")

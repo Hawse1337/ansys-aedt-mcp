@@ -39,6 +39,26 @@ def _setup(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
     return candidate, allowlist
 
 
+def test_new_registration_with_revised_output_scope_replaces_old_request(tmp_path, monkeypatch):
+    candidate, _ = _setup(tmp_path, monkeypatch)
+    first, _ = contract.build_request(
+        "new_model", str(candidate), "first registration", request_type="new_builder",
+        output_roots=[str(tmp_path / "outside")],
+    )
+    revised, revised_path = contract.build_request(
+        "new_model", str(candidate), "corrected output scope", request_type="new_builder",
+        output_roots=[str(tmp_path / "artifacts")],
+    )
+    retry, retry_path = contract.build_request(
+        "new_model", str(candidate), "retry", request_type="new_builder",
+        output_roots=[str(tmp_path / "artifacts")],
+    )
+    assert revised["request_id"] != first["request_id"]
+    assert revised["superseded_requests"] == [first["request_id"]]
+    assert revised["request_id"] == retry["request_id"]
+    assert revised_path == retry_path
+
+
 def test_request_contract_computes_hashes_and_writes_request(tmp_path: Path, monkeypatch):
     candidate, _allowlist = _setup(tmp_path, monkeypatch)
 
