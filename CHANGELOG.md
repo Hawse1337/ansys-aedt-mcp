@@ -1,23 +1,40 @@
 # Changelog
 
+## 1.7.1 - 2026-12-02
+
+- **Physics pre-registration gate.** `run_approved_builder` can require a
+  `physics_contract.json` next to the run output (or its campaign parent);
+  missing/incomplete contracts are refused before AEDT launches. Policy is
+  operator-controlled via `physics_gate.local.json` or
+  `AEDT_GUARD_REQUIRE_PHYSICS_CONTRACT`.
+- **Long builder runs survive client timeouts.** A timed-out call now retains
+  the managed AEDT session and working copy and returns
+  `status=timeout`/`session_retained` instead of closing the solver.
+- **Builder evidence retention.** `keep_work=True` keeps the full working
+  copy; successful runs copy solver `*.profile` files to `<outdir>/_profiles`
+  automatically, including adaptive/memory/solved-tet summaries.
+- **Per-band S11 and realized-gain evidence.** Band acceptance honors per-band
+  limits and native realized-gain export is retained.
+
+
 ## 1.6.1 - 2026-11-25
 
 - **`abort_analysis` is now exposed as an MCP tool.** Agents can stop a running solve on an
   explicit target with a clean stop; it changes no geometry, setup or report.
 - **Overlay trace styling and equal-brightness workflow.** `overlay_specs` applies an explicit
   solid width/color palette; `keep_report=True` keeps the report so the caller can save/reopen the
-  project and export it by `report_name`. Reopening clears AEDT's pasted-trace selection highlight,
+  project and export it by eport_name`. Reopening clears AEDT's pasted-trace selection highlight,
   which otherwise makes the live base trace render dimmer in non-graphical exports.
 - **Far-field sphere setup is now a fixed zero-approval tool.** `set_infinite_sphere` replaces
   only the named Radiation/InfiniteSphere field setup, so widening theta to -180..180 or changing
   phi/step no longer requires a builder code change or an approval request. It reports
-  `requires_resolve=false`; no FEM re-solve is needed, and geometry/solver settings are untouched.
-- **Native trace overlays.** `report_specs` now accepts `overlay_specs`: the guard creates the
+  equires_resolve=false`; no FEM re-solve is needed, and geometry/solver settings are untouched.
+- **Native trace overlays.** eport_specs` now accepts `overlay_specs`: the guard creates the
   source report, uses AEDT's native `CopyTracesData` + `PasteTraces` to paste its trace data as a
   static trace into the base report, then exports the base JPG. This combines traces whose primary
   sweeps differ (for example E-plane `Theta` and H-plane `Phi`) in one native AEDT report. Verified
   live on the phase-2 full model at 10 GHz; temporary reports are removed afterwards.
-- **Custom read-only report images.** `export_report_image` now accepts `report_specs`, letting an
+- **Custom read-only report images.** `export_report_image` now accepts eport_specs`, letting an
   agent create arbitrary native AEDT reports (category, expressions, plot type, variations, sweep
   variables, context) and export JPGs without builder approval or arbitrary code. Temporary reports
   are removed after export; geometry/solve state is untouched. The fixed 3D/E/H templates remain
@@ -28,8 +45,8 @@
   blocked `open_project` and `export_report_image`; stale-lock clearing is still required when a
   crashed process left `.aedt.lock` behind. Verified live by opening the phase-2 full-model project
   and exporting native 3D/E/H images.
-- **First registration of new builders.** `request_builder_approval` now accepts
-  `request_type="new_builder"` with complete `new_params`, absolute `output_roots`, optional
+- **First registration of new builders.** equest_builder_approval` now accepts
+  equest_type="new_builder"` with complete `new_params`, absolute `output_roots`, optional
   `targets` and an entrypoint. The operator GUI creates the allowlist entry only after approval;
   unknown builders no longer disappear as an `unknown builder` request. The GUI also accepts and
   displays new-builder requests, and the watcher no longer calls a bare candidate-hash change a
@@ -47,23 +64,23 @@
   cleared; stale approvals show a refresh message instead of a raw "request is no longer pending"
   error. The recurring refresh timer is now single-scheduled instead of multiplying on every manual
   refresh.
-- **Approval churn controls.** `request_builder_approval` now reports
+- **Approval churn controls.** equest_builder_approval` now reports
   `approval_churn` (requests/24h, warning level, message). Optional
   `approval_churn_warn_after`/`approval_churn_limit` builder settings stop incremental
   production-builder debug loops; `docs/EXPERIMENTAL_BUILDERS.md` documents the dev-builder lane.
 - **Measurement sampling / approval UX.** Documented that a true 5° native pattern needs the
   builder's far-field sampling parameter approved once; changing its value afterwards is a normal
   parameter run, not another approval. Approval schema merging now preserves explicit
-  `min`/`max`/`default`/`required` declarations when an inferred entry already exists.
+  `min`/`max`/`default`/equired` declarations when an inferred entry already exists.
 - **Approval/pending cleanup and report-name fix.** Superseded approvals are archived and removed
   from `pending/` (old tombstones are purged on reconcile), and `export_report_image` accepts an
-  omitted `report_name` without passing `None` through the backend.
+  omitted eport_name` without passing `None` through the backend.
 - **Approved builders (autonomous modelling).** New `run_approved_builder` tool executes an
   operator-allowlisted builder script (SHA-256 verified at MCP and worker layers, typed parameter
   validation, output roots, unique project copy, managed session, attach-only wrapper, artifact
   and audit detail). No per-run arbitrary-code opt-in is required. `docs/BUILDERS.md` documents
   the allowlist, operator workflow and residual same-user risk.
-- **Guard-generated approval requests (2026-11-23).** New non-executing `request_builder_approval`
+- **Guard-generated approval requests (2026-11-23).** New non-executing equest_builder_approval`
   tool: an agent supplies a candidate path + reason; the guard computes the candidate SHA-256,
   reads the old approved hash, writes a pending request/sidecar, deduplicates repeated calls and
   audits the request. `run_approved_builder` returns `approval_required` with
@@ -83,8 +100,8 @@
   `submit_guarded_run` also records `builder_id="guarded_run"` provenance, so manual runs that
   bypass the approved builder remain visible. This is visibility/evidence, not yet task-mode
   enforcement.
-- **Approval preflight / wait / budget (2026-11-23).** `request_builder_approval` now runs a
-  server-side preflight: candidate compiles, `run()` arguments must be present in the allowlist
+- **Approval preflight / wait / budget (2026-11-23).** equest_builder_approval` now runs a
+  server-side preflight: candidate compiles, un()` arguments must be present in the allowlist
   or declared in the same request, declared parameter schemas are validated, and a static risk
   level is recorded. Failures return `status=preflight_failed` and create no pending request.
   New `wait_for_builder_approval` waits once for a terminal decision instead of polling; timeout
@@ -95,7 +112,7 @@
   solved data for any frequency, plot selection and image size. E uses the dB-radial
   `Radiation Pattern`; H uses a native rectangular Phi/dB plot (the H cut varies only ~0.5 dB,
   so AEDT's automatic Radiation Pattern radius was linear and Phi wrapped past 360°). Passing
-  `report_name` exports an already-saved operator report (e.g. the 5° dual-trace `Gain Plot1`)
+  eport_name` exports an already-saved operator report (e.g. the 5° dual-trace `Gain Plot1`)
   exactly as configured. It never rebuilds, solves, saves
   or changes geometry, and it does **not** require a builder/allowlist approval. Tool surface 66,
   tests 505.
@@ -113,7 +130,7 @@
 **Same-version release rebuild (2026-11-21).** The v0.3.2 wheel/sdist/source assets were rebuilt
 from this commit (still 0.3.2; no new tag) so installers contain the follow-up fixes: PID->port
 attach with version pinning, guarded HFSS app factory, realistic project APIs, truthful close
-(\`pid_reused\` / \`release_error\`), per-consumer project normalization and \`clear_stale_lock\` audit.
+(\`pid_reused\` / \elease_error\`), per-consumer project normalization and \`clear_stale_lock\` audit.
 Test suite at rebuild time: **481 passed, 1 skipped, 118 subtests**.
 
 - **Audit follow-ups.** Restored version pinning on attach (version+port; the vendor bug only
@@ -146,7 +163,7 @@ Follow-up fixes from the second real-agent session (kept on 0.3.2; no new releas
 
 Follow-up from the round-2 adversarial re-review (client consistency + regressions):
 
-- WR90: `build_wr90_waveguide` accepts `run_token` so it can be used under
+- WR90: `build_wr90_waveguide` accepts un_token` so it can be used under
   `AEDT_GUARD_ENFORCE=1`; the extra guarded-run setups now carry the run token.
 - Guarded-run adapter commands (`preflight_design`, `finalize_solve`, `export_*`, …) are appended to
   the guard-wide audit log; launch is audited only after its bookkeeping result is known.
@@ -154,7 +171,7 @@ Follow-up from the round-2 adversarial re-review (client consistency + regressio
   (`desktop_class.aedt_process_id`/`port`), closing the vendor-fallback path for `create_design`.
 - Managed registry prunes dead records on new launches; the launcher test seam was removed
   (tests patch `_trusted_aedt_roots` explicitly instead).
-- Client docs consistency: Codex TOML snippet now contains `required` / approval mode / disabled
+- Client docs consistency: Codex TOML snippet now contains equired` / approval mode / disabled
   tools; shipped AGENTS examples match the live six-variable never-set policy; DSH DETAIL and
   skill text no longer claim flat `enforcement` or "every worker command"; test command corrected to
   `python -m pytest tests -q`.
@@ -177,15 +194,15 @@ Hardening after an adversarial review of 0.3.0 (three independent reviewers):
   enable recipe.
 - Tokens: run tokens must name their full scope; a setup-scoped token no longer authorises
   `analyze_all_designs` or a call that omits project/design/setup.
-- Solve coverage: `build_wr90_waveguide(solve=True)` and `run_python_script` bodies now pass the
+- Solve coverage: `build_wr90_waveguide(solve=True)` and un_python_script` bodies now pass the
   analysis gate when `AEDT_GUARD_ENFORCE=1`.
 - Audit: launch/release events are audited, audit health is reported by `guard_status`,
   `summarize` reports malformed lines (`tampered`), token paths that do not exist no longer divert
   the campaign audit.
 - Tool output paths under the guard state directory are refused (`export_results`,
   `export_config`, `screenshot`, `save_project`).
-- Client integration: Codex example/live config uses `required = true`,
-  `default_tools_approval_mode = "prompt"` and disables `run_python_*`; DSH gets an always-loaded
+- Client integration: Codex example/live config uses equired = true`,
+  `default_tools_approval_mode = "prompt"` and disables un_python_*`; DSH gets an always-loaded
   fail-closed `AGENTS.md`, guard policy in the MCP instructions, bundle timeouts, and a
   rewritten AEDT skill without direct-launch advice.
 - Tests: `tests/conftest.py` redirects guard state to a temp dir for the whole suite; new negative
