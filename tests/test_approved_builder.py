@@ -183,6 +183,8 @@ def test_mcp_tool_success_path_uses_unique_copy_and_cleans_work(tmp_path: Path, 
     allowlist = tmp_path / "builders.json"
     allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
     monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    provenance = tmp_path / "optimization_runs.jsonl"
+    monkeypatch.setenv("AEDT_OPTIMIZATION_PROVENANCE", str(provenance))
     project = tmp_path / "source.aedt"
     project.write_text("original-bytes", encoding="utf-8")
     outdir = tmp_path / "artifacts"
@@ -191,7 +193,8 @@ def test_mcp_tool_success_path_uses_unique_copy_and_cleans_work(tmp_path: Path, 
 
     async def fake_worker_call(command, **kwargs):
         captured.update({"command": command, **kwargs})
-        return {"executed": True, "result": {"saved": str(outdir / "P0_demo.aedt")}}
+        return {"executed": True, "run_id": "worker-123", "script_sha256": entry["sha256"],
+                "result": {"saved": str(outdir / "P0_demo.aedt")}}
 
     monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
     result = asyncio.run(
@@ -213,6 +216,26 @@ def test_mcp_tool_success_path_uses_unique_copy_and_cleans_work(tmp_path: Path, 
     assert not any((outdir / "_work").rglob("*.aedt")) if (outdir / "_work").exists() else True
     assert result["working_project"] == args["project_path"]
     assert result["requested_project"] == str(project.resolve())
+    assert result["run_id"].startswith("builder-")
+    assert result["worker_run_id"] == "worker-123"
+    assert result["script_sha256"] == entry["sha256"]
+    assert result["project_sha256"] == sha256_file(project)
+    assert result["provenance"]["run_id"] == result["run_id"]
+    assert json.loads(provenance.read_text(encoding="utf-8").splitlines()[-1])["run_id"] == result["run_id"]
+
+    async def changed_worker_call(command, **kwargs):
+        return {"executed": True, "script_sha256": "0" * 64, "result": {}}
+
+    monkeypatch.setattr(mcp_server, "_worker_call", changed_worker_call)
+    with pytest.raises(BuilderError, match="changed during execution"):
+        asyncio.run(mcp_server.run_approved_builder(
+            builder_id="demo", project_path=str(project), outdir=str(outdir),
+            params={"theta_deg": 20, "family": "A"}, pid=1234,
+        ))
+    failed = json.loads(provenance.read_text(encoding="utf-8").splitlines()[-1])
+    assert failed["status"] == "failed"
+    assert failed["run_id"].startswith("builder-")
+    assert failed["run_id"] != result["run_id"]
 
 
 def test_mcp_tool_keep_work_preserves_solved_workcopy(tmp_path: Path, monkeypatch):
@@ -231,7 +254,7 @@ def test_mcp_tool_keep_work_preserves_solved_workcopy(tmp_path: Path, monkeypatc
     outdir.mkdir()
 
     async def fake_worker_call(command, **kwargs):
-        return {"executed": True, "result": {}}
+        return {"executed": True, "script_sha256": entry["sha256"], "result": {}}
 
     monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
     result = asyncio.run(
@@ -324,6 +347,8 @@ def test_mcp_tool_timeout_keeps_session_alive(tmp_path: Path, monkeypatch):
         )
     )
     assert result["status"] == "timeout"
+    assert result["run_id"].startswith("builder-")
+    assert result["provenance"]["run_id"] == result["run_id"]
     assert result["timed_out"] is True
     assert result["session_retained"] is True
     assert result["pid"] == 4321

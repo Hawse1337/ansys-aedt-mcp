@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Give each completed approved-Builder execution a nonempty run ID shared by
+  its response and provenance record. Include the approved script and source
+  project hashes so search campaigns can verify observation identity.
 - Check first-time Builder registrations when low-risk automatic approval is
   enabled. Numerical and geometry-planning scripts can qualify within an
   existing operator-authorized scope.

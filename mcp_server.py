@@ -797,6 +797,7 @@ async def run_approved_builder(
         for candidate, label in ((final_project, "project_path"), (final_outdir, "outdir")):
             _reject_guard_state_path(candidate, label)
         project_digest = target_digest(entry, final_project, (params or {}).get("design"))
+        source_project_sha256 = sha256_file(final_project)
         request.update(project_path=final_project, outdir=final_outdir, project_sha256=project_digest)
         cleaned = validate_params(entry, params)
         physics_contract, physics_meta = check_for_run(
@@ -887,6 +888,7 @@ async def run_approved_builder(
             response["request"] = request
         return response
 
+    execution_id = f"builder-{uuid.uuid4().hex}"
     work_root = Path(final_outdir) / "_work"
     work_dir = None
     working_project = None
@@ -901,7 +903,7 @@ async def run_approved_builder(
         working_name = "p0work_%s%s" % (uuid.uuid4().hex, Path(final_project).suffix)
         working_project = work_dir / working_name
         shutil.copy2(final_project, working_project)
-        if project_digest and sha256_file(working_project) != project_digest:
+        if sha256_file(working_project) != source_project_sha256:
             raise BuilderError("source project changed during preparation")
         if pid is None and port is None:
             launched = await launch_aedt(non_graphical=True)
@@ -929,6 +931,12 @@ async def run_approved_builder(
         )
         result["builder"] = builder_id
         result["params"] = cleaned
+        if result.get("run_id"):
+            result["worker_run_id"] = str(result["run_id"])
+        result["run_id"] = execution_id
+        if result.get("script_sha256") != entry["sha256"]:
+            raise BuilderError("approved Builder identity changed during execution")
+        result["project_sha256"] = source_project_sha256
         result["physics_contract"] = physics_meta
         result["requested_project"] = final_project
         result["working_project"] = str(working_project)
@@ -980,14 +988,15 @@ async def run_approved_builder(
             result["artifact_warning"] = "no new artifact appeared under outdir during the run"
         result["provenance"] = _record_provenance(
             "completed",
-            run_id=str(result.get("run_id") or ""),
+            run_id=result["run_id"],
             artifacts=result["artifacts"],
             script_sha=str(entry.get("sha256") or ""),
         )
         return result
     except asyncio.CancelledError:
         # The client/tool cancellation does not prove the worker stopped; keep the working copy.
-        _record_provenance("cancelled", error="client cancelled while worker was running")
+        _record_provenance("cancelled", run_id=execution_id,
+                           error="client cancelled while worker was running")
         _audit_worker_call(
             "run_approved_builder", pid=pid, port=port,
             arguments=audit_args, outcome="refused",
@@ -1000,7 +1009,6 @@ async def run_approved_builder(
         # caller to launch a fresh session on retry.  Keep both the working copy
         # and the managed session so the caller can inspect artifacts or poll it.
         retain_work = True
-        _record_provenance("timeout", error="%s: %s" % (type(exc).__name__, exc))
         _audit_worker_call(
             "run_approved_builder", pid=pid, port=port,
             arguments=audit_args, outcome="timeout",
@@ -1018,6 +1026,7 @@ async def run_approved_builder(
             pass
         return {
             "builder_id": builder_id,
+            "run_id": execution_id,
             "executed": False,
             "status": "timeout",
             "timed_out": True,
@@ -1034,12 +1043,13 @@ async def run_approved_builder(
                 "the pending request to settle, then inspect artifacts or query "
                 "get_analysis_status with this pid/port."
             ),
-            "provenance": _record_provenance("timeout", error=str(exc)),
+            "provenance": _record_provenance("timeout", run_id=execution_id, error=str(exc)),
         }
     except Exception as exc:  # noqa: BLE001 - report + cleanup
         if isinstance(exc, TimeoutError):
             retain_work = True
-        _record_provenance("failed", error="%s: %s" % (type(exc).__name__, exc))
+        _record_provenance("failed", run_id=execution_id,
+                           error="%s: %s" % (type(exc).__name__, exc))
         _audit_worker_call(
             "run_approved_builder", pid=pid, port=port,
             arguments=audit_args, outcome="refused",

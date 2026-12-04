@@ -47,9 +47,11 @@ def test_mcp_records_optimizer_provenance(tmp_path: Path, monkeypatch):
     project.write_text("{}", encoding="utf-8")
     outdir = tmp_path / "artifacts"
     outdir.mkdir()
+    approved_sha = json.loads(allowlist.read_text(encoding="utf-8"))["builders"]["demo"]["sha256"]
 
     async def fake_worker_call(command, **kwargs):
-        return {"executed": True, "result": {"saved": str(outdir / "P0_demo.aedt")}}
+        return {"executed": True, "script_sha256": approved_sha,
+                "result": {"saved": str(outdir / "P0_demo.aedt")}}
 
     monkeypatch.setattr(mcp_server, "_worker_call", fake_worker_call)
     result = asyncio.run(
