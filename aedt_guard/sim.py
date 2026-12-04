@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from worker_client import WorkerPendingError, WorkerTimeoutError
+
 STAGES = (
     "CREATED",
     "PREPARED",
@@ -176,6 +178,15 @@ class CampaignRunner:
         self._stage(stage, error=str(error)[:600], **extra)
         self.store.set_status(self.run_id, stage, notes=json.dumps(self.stage_log, ensure_ascii=False))
 
+    def _record_engine_failure(self, native_errors: list[str]) -> bool:
+        if not any("engine terminated unexpectedly" in message.casefold() for message in native_errors):
+            return False
+        self._fail(
+            FAILED, "E_SOLVE_ENGINE_EXIT: AEDT reported an unexpected engine termination",
+            native_errors=native_errors,
+        )
+        return True
+
     # -------------------------------------------------------------------- run
     def run(self) -> str:
         policy = self.spec.get("execution_policy") or {}
@@ -199,19 +210,39 @@ class CampaignRunner:
 
         try:
             submitted = self.adapter.submit()
+        except (WorkerTimeoutError, WorkerPendingError) as exc:
+            self._fail(RECOVERY_REQUIRED, f"solve response pending: {exc}")
+            return RECOVERY_REQUIRED
         except Exception as exc:  # noqa: BLE001
             self._fail(FAILED, f"submit failed: {exc}")
             return FAILED
-        self._stage("SOLVING", started=bool(submitted.get("started")))
+        native_blocking = submitted.get("native_blocking") is True
+        native_errors = submitted.get("native_errors") or []
+        self._stage(
+            "SOLVING",
+            started=bool(submitted.get("started")),
+            **({"native_blocking": True} if native_blocking else {}),
+        )
+        if self._record_engine_failure(native_errors):
+            return FAILED
 
-        try:
-            waited = self.adapter.wait(
-                min(self.timeout_s, budget_s) if budget_s is not None else self.timeout_s,
-                self.poll_interval_s,
-            )
-        except Exception as exc:  # noqa: BLE001
-            self._fail(RECOVERY_REQUIRED, f"wait failed: {exc}")
-            return RECOVERY_REQUIRED
+        if native_blocking:
+            if submitted.get("started") is not True:
+                self._fail(
+                    FAILED, "native blocking solve returned an error",
+                    **({"native_errors": native_errors} if native_errors else {}),
+                )
+                return FAILED
+            waited = {"poll_count": 0}
+        else:
+            try:
+                waited = self.adapter.wait(
+                    min(self.timeout_s, budget_s) if budget_s is not None else self.timeout_s,
+                    self.poll_interval_s,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._fail(RECOVERY_REQUIRED, f"wait failed: {exc}")
+                return RECOVERY_REQUIRED
         if waited.get("timed_out"):
             if budget_exceeded():
                 self._abort_and_fail(
@@ -231,13 +262,26 @@ class CampaignRunner:
                 f"{policy.get('max_run_minutes')} before post-processing"
             )
             return FAILED
-        self._stage("SOLVED", poll_count=waited.get("poll_count"))
         extra = list(getattr(self.adapter, "extra_setups", None) or [])
         if extra:
             self._stage("SOLVING_EXTRA", setups=extra)
             for name in extra:
                 try:
-                    self.adapter.analyze_setup(name)
+                    extra_submission = self.adapter.analyze_setup(name) or {}
+                    extra_errors = extra_submission.get("native_errors") or []
+                    if self._record_engine_failure(extra_errors):
+                        return FAILED
+                    native_errors = native_errors + extra_errors
+                    if extra_submission.get("native_blocking") is True:
+                        if extra_submission.get("started") is not True:
+                            self._fail(
+                                FAILED, f"native blocking solve for extra setup {name!r} returned an error",
+                                **({"native_errors": extra_errors} if extra_errors else {}),
+                            )
+                            return FAILED
+                        if budget_exceeded():
+                            break
+                        continue
                     extra_wait = self.adapter.wait_setup(
                         name, self.timeout_s, self.poll_interval_s
                     )
@@ -256,7 +300,7 @@ class CampaignRunner:
                     f"{policy.get('max_run_minutes')}"
                 )
                 return FAILED
-        return self._finish()
+        return self._finish(poll_count=waited.get("poll_count"), native_errors=native_errors)
 
     def resume(self, last_stage: str | None = None) -> str:
         """Continue a run after a crash without re-solving.
@@ -280,7 +324,13 @@ class CampaignRunner:
             self.stage_log = prior
         return self._finish(resumed_from=status)
 
-    def _finish(self, resumed_from: str | None = None) -> str:
+    def _finish(
+        self,
+        resumed_from: str | None = None,
+        *,
+        poll_count: int | None = None,
+        native_errors: list[str] | None = None,
+    ) -> str:
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         try:
             final = self.adapter.finalize()
@@ -291,10 +341,15 @@ class CampaignRunner:
             self._fail(RECOVERY_REQUIRED, "project was not saved after the solve")
             return RECOVERY_REQUIRED
         if final.get("solution_data_complete") is False:
-            self._fail(FAILED, "solution data missing for: "
-                       + ", ".join(final.get("incomplete_setups") or []))
+            self._fail(
+                FAILED, "E_SOLVE_NO_DATA: solution data missing for: "
+                + ", ".join(final.get("incomplete_setups") or []),
+                **({"native_errors": native_errors} if native_errors else {}),
+            )
             return FAILED
 
+        if resumed_from is None:
+            self._stage("SOLVED", poll_count=poll_count)
         extra = {"resumed_from": resumed_from} if resumed_from else {}
         self._stage("EXPORTING", **extra)
 

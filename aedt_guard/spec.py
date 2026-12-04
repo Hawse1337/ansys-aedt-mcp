@@ -179,6 +179,12 @@ def validate_spec(spec: dict[str, Any]) -> list[str]:
             value = policy.get(key)
             if value is not None and (not isinstance(value, int) or value < 1):
                 problems.append(f"execution_policy.{key} must be a positive integer or null");
+        if policy.get("frequency_distribution") not in (None, "serial"):
+            problems.append("execution_policy.frequency_distribution must be 'serial' or null")
+        elif policy.get("frequency_distribution") == "serial" and policy.get("num_tasks") not in (None, 1):
+            problems.append("serial frequency distribution requires one solver task")
+        if policy.get("frequency_distribution") == "serial" and policy.get("num_gpus") is not None:
+            problems.append("serial frequency distribution requires CPU-only execution")
 
     objectives = spec.get("objectives")
     if objectives is not None:
@@ -351,6 +357,7 @@ def resolve_solver_settings(
     num_cores: int | None = None,
     num_tasks: int | None = None,
     num_gpus: int | None = None,
+    frequency_distribution: str | None = None,
     cpu_count: int | None = None,
 ) -> dict[str, Any]:
     """Resolve the solver parallelism for one run.
@@ -365,7 +372,14 @@ def resolve_solver_settings(
     requested_cores = num_cores if num_cores is not None else policy.get("num_cores")
     requested_tasks = num_tasks if num_tasks is not None else policy.get("num_tasks")
     requested_gpus = num_gpus if num_gpus is not None else policy.get("num_gpus")
-    if requested_cores is None and requested_tasks is None and requested_gpus is None:
+    distribution = frequency_distribution if frequency_distribution is not None else policy.get("frequency_distribution")
+    if distribution not in (None, "serial"):
+        raise SpecError("frequency_distribution must be 'serial' or null")
+    if distribution == "serial" and requested_tasks not in (None, 1):
+        raise SpecError("serial frequency distribution requires one solver task")
+    if distribution == "serial" and requested_gpus is not None:
+        raise SpecError("serial frequency distribution requires CPU-only execution")
+    if requested_cores is None and requested_tasks is None and requested_gpus is None and distribution is None:
         return {"requested": {}, "effective": {}, "warnings": [], "total_cores": None}
 
     for name, value in (("num_cores", requested_cores), ("num_tasks", requested_tasks),
@@ -410,6 +424,7 @@ def resolve_solver_settings(
         "effective": effective,
         "warnings": warnings,
         "total_cores": total,
+        **({"frequency_distribution": distribution} if distribution is not None else {}),
     }
 
 

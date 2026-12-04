@@ -1678,6 +1678,9 @@ class PyAedtBackend:
         if not isinstance(save, bool):
             raise BackendCommandError("save must be a boolean")
 
+        # AEDT 2023 R1 lacks the desktop-wide activity query. Its native
+        # CloseProjectNoForce operation refuses to close a running project.
+        legacy_no_force = getattr(desktop, "aedt_version_id", None) == "2023.1" and not save
         available = [str(item) for item in _read_value(desktop, "project_list")]
         closed = []
         not_found = []
@@ -1685,6 +1688,13 @@ class PyAedtBackend:
             name = raw_name.strip()
             if name not in available:
                 not_found.append(name)
+                continue
+            if legacy_no_force:
+                desktop.odesktop.CloseProjectNoForce(name)
+                available = [str(item) for item in _read_value(desktop, "project_list")]
+                if name in available:
+                    raise BackendCommandError(f"AEDT refused non-forced close of project {name!r}")
+                closed.append(name)
                 continue
             try:
                 require_idle_desktop(desktop)

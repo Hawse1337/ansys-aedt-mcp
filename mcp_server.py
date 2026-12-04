@@ -2335,12 +2335,15 @@ def submit_guarded_run(
     purpose: str = "manual",
     source: str = "manual",
     optimizer: str = "",
+    frequency_distribution: Literal["serial"] | None = None,
 ) -> dict[str, Any]:
     """Submit one guarded run and return immediately with its run_id (v1.6).
 
     The background runner performs preflight, submission, polling, save +
     solution-data verification, artifact export and evaluation, and only then
     marks the run COMPLETED. Query progress with ``get_run_status``.
+    ``frequency_distribution="serial"`` requests single-task HFSS frequency
+    sweeps with shared-memory cores for each frequency.
 
     Optional campaign/candidate/purpose/source/optimizer provenance is recorded for the
     approver GUI (defaults to manual). It is not used by the solver.
@@ -2369,6 +2372,7 @@ def submit_guarded_run(
         num_cores=num_cores,
         num_tasks=num_tasks,
         num_gpus=num_gpus,
+        frequency_distribution=frequency_distribution,
         cpu_count=os.cpu_count(),
     )
     # Preserve ordinary legacy cache hits. Requests whose semantics changed
@@ -2393,6 +2397,8 @@ def submit_guarded_run(
         sweep_name=sweep_name,
         farfield_setup_name=farfield_setup_name,
         extra_setups=extra_setups,
+        **({"frequency_distribution": solver["frequency_distribution"]}
+           if "frequency_distribution" in solver else {}),
     )
     with Store(paths["db"]) as store:
         cached = store.find_completed_by_cache_key(spec["project"], cache_key)

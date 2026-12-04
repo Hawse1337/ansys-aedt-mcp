@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from io import StringIO
@@ -1029,7 +1030,12 @@ class OfficialCapabilities:
         )
         if not _verdict["allowed"]:
             raise CapabilityError("E_UNGUARDED_ANALYZE: " + _verdict["reason"])
+        frequency_distribution = arguments.get("frequency_distribution")
+        if frequency_distribution is not None and frequency_distribution != "serial":
+            raise CapabilityError("frequency_distribution must be 'serial' or omitted")
         analyze_all = _boolean(arguments, "analyze_all_designs", False)
+        if frequency_distribution and (analyze_all or not setup_name):
+            raise CapabilityError("Serial frequency distribution requires one named setup")
         if analyze_all:
             if setup_name:
                 raise CapabilityError(
@@ -1069,13 +1075,26 @@ class OfficialCapabilities:
         requested_gpus = _positive_int(arguments, "num_gpus")
         requested_auto_settings = _boolean(arguments, "use_auto_settings", True)
         acf_file = _optional_text(arguments, "acf_file") or None
+        distribution_options = {}
+        if frequency_distribution == "serial":
+            if (getattr(app, "design_type", None) != "HFSS" or setup_name not in app.get_setups()
+                    or solve_in_batch or requested_cores is None or requested_tasks != 1
+                    or requested_gpus is not None or acf_file
+                    or _optional_text(arguments, "machine", "localhost") not in ("", "localhost")):
+                raise CapabilityError(
+                    "Serial frequency distribution requires a local interactive HFSS setup, "
+                    "an explicit core count, one task and no GPU or custom ACF"
+                )
+            # PyAEDT writes a malformed empty entry for []. Allow only a single
+            # variation, keeping frequencies and distributed matrix solvers off.
+            distribution_options = {"allowed_distribution_types": ["Variations"], "num_variations_to_distribute": 1}
         icepak_safe_mode = _boolean(arguments, "icepak_safe_mode", True)
         safe_mode_applied = bool(_is_icepak(app) and icepak_safe_mode and not acf_file)
         effective_cores = 1 if safe_mode_applied else requested_cores
         effective_tasks = 1 if safe_mode_applied and requested_tasks else requested_tasks
         effective_gpus = None if safe_mode_applied else requested_gpus
         effective_auto_settings = (
-            False if safe_mode_applied else requested_auto_settings
+            False if safe_mode_applied or frequency_distribution == "serial" else requested_auto_settings
         )
         adjustments = []
         if safe_mode_applied and requested_cores not in (None, 1):
@@ -1113,6 +1132,27 @@ class OfficialCapabilities:
         if setup_readback["applicable"] and not setup_readback["readback_confirmed"]:
             submission_warnings.append("Native HFSS solver/frequency readback was incomplete; inspect the setup and native profile.")
         submitted_at_utc = datetime.now(timezone.utc).isoformat()
+        # HFSS in 2023 R1 has a blocking Analyze(setup) call and no desktop-wide
+        # activity query. Report the native call mode so the campaign can proceed
+        # to its normal evidence checks once the call has returned.
+        native_blocking = (
+            not solve_in_batch
+            and getattr(desktop, "aedt_version_id", None) == "2023.1"
+            and getattr(app, "design_type", None) == "HFSS"
+            and setup_name in app.get_setups()
+        )
+        active_project = getattr(app, "project_name", project_name)
+        active_design = getattr(app, "design_name", design_name)
+
+        def scoped_errors() -> list[str] | None:
+            if not active_project or not active_design:
+                return None
+            try:
+                return list(desktop.odesktop.GetMessages(active_project, active_design, 2))
+            except Exception:  # Native message readback is ancillary to analysis.
+                return None
+
+        before_errors = scoped_errors() if native_blocking else None
         if solve_in_batch:
             # Batch solve closes and reopens the .aedt file, so it needs a saved
             # project; keep the original PyAEDT path for that mode.
@@ -1145,9 +1185,15 @@ class OfficialCapabilities:
                     acf_file=acf_file,
                     use_auto_settings=effective_auto_settings,
                     revert_to_initial_mesh=revert_to_initial_mesh,
-                    blocking=False,
+                    blocking=native_blocking,
+                    **distribution_options,
                 )
             )
+        after_errors = scoped_errors() if before_errors is not None else None
+        native_errors = []
+        if after_errors is not None and before_errors is not None:
+            new_errors = (Counter(after_errors) - Counter(before_errors)).elements()
+            native_errors = [str(message)[:600] for message in new_errors][-10:]
         # v1.5 additive evidence fields (None = could not determine)
         ff_sphere_present: bool | None = None
         try:
@@ -1176,10 +1222,12 @@ class OfficialCapabilities:
             "target": self._target(target),
             "started": started,
             "validation_passed": True,
-            "project_name": getattr(app, "project_name", project_name),
-            "design_name": getattr(app, "design_name", design_name),
+            "project_name": active_project,
+            "design_name": active_design,
             "setup_name": setup_name,
             "mode": "batch" if solve_in_batch else "interactive",
+            "native_blocking": native_blocking,
+            **({"native_errors": native_errors} if native_errors else {}),
             "solver_completion_confirmed": False,
             "convergence_confirmed": False,
             "submitted_at_utc": submitted_at_utc,
@@ -1200,6 +1248,8 @@ class OfficialCapabilities:
                 "num_tasks": effective_tasks,
                 "num_gpus": effective_gpus,
                 "use_auto_settings": effective_auto_settings,
+                **({"frequency_distribution": frequency_distribution, **distribution_options}
+                   if distribution_options else {}),
             },
             "resource_adjustments": adjustments,
         }

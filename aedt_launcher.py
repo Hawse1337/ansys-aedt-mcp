@@ -117,6 +117,34 @@ def _port_is_open(port: int) -> bool:
         return False
 
 
+def _windows_processor_count() -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    class SystemInfo(ctypes.Structure):
+        _fields_ = [
+            ("processor_architecture", wintypes.WORD),
+            ("reserved", wintypes.WORD),
+            ("page_size", wintypes.DWORD),
+            ("minimum_address", ctypes.c_void_p),
+            ("maximum_address", ctypes.c_void_p),
+            ("active_processor_mask", ctypes.c_size_t),
+            ("number_of_processors", wintypes.DWORD),
+            ("processor_type", wintypes.DWORD),
+            ("allocation_granularity", wintypes.DWORD),
+            ("processor_level", wintypes.WORD),
+            ("processor_revision", wintypes.WORD),
+        ]
+
+    # GetSystemInfo returns the current processor group's count.
+    get_system_info = ctypes.WinDLL("kernel32").GetSystemInfo
+    get_system_info.argtypes = [ctypes.POINTER(SystemInfo)]
+    get_system_info.restype = None
+    info = SystemInfo()
+    get_system_info(ctypes.byref(info))
+    return info.number_of_processors
+
+
 class AedtLauncher:
     def __init__(
         self,
@@ -311,7 +339,13 @@ class AedtLauncher:
         if non_graphical:
             command.append("-ng")
         deadline = self._monotonic() + effective_timeout
-        process = self._process_factory(command, cwd=str(executable.parent))
+        launch_options: dict[str, Any] = {"cwd": str(executable.parent)}
+        if sys.platform == "win32" and "NUMBER_OF_PROCESSORS" not in os.environ:
+            # HFSS 2023 R1 can abort if a launcher omits this system variable.
+            environment = os.environ.copy()
+            environment["NUMBER_OF_PROCESSORS"] = str(_windows_processor_count())
+            launch_options["env"] = environment
+        process = self._process_factory(command, **launch_options)
         self._unfinished_launch = (process, selected_port, version, non_graphical)
         # Record ownership before the readiness handshake: the broker's managed-session
         # enforcement must see this PID as guard-launched, or its own probe is refused.

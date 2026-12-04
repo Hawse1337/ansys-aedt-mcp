@@ -93,21 +93,7 @@ class GuardedAdapter:
         )
 
     def submit(self) -> dict[str, Any]:
-        return self._call(
-            "analyze_design",
-            {
-                "project_name": self.project_name,
-                "design_name": self.design_name,
-                "setup_name": self.setup_name,
-                "save_before_solve": False,
-                **({"run_token": self.run_token} if self.run_token else {}),
-                **{
-                    key: value
-                    for key, value in (self.solver_settings.get("effective") or {}).items()
-                    if value not in (None, 0)
-                },
-            },
-        )
+        return self.analyze_setup(self.setup_name)
 
     def wait(self, timeout_s: float, poll_interval_s: float) -> dict[str, Any]:
         started = time.monotonic()
@@ -140,15 +126,16 @@ class GuardedAdapter:
             time.sleep(poll_interval_s)
 
     def finalize(self) -> dict[str, Any]:
-        # Probe only the setup this run was told to solve: a reused project may
+        # Probe only setups this run was told to solve: a reused project may
         # contain other setups/sweeps that belong to different experiments, and
         # their absence of solution data must not fail this run.
         arguments: dict[str, Any] = {
             "project_name": self.project_name,
             "design_name": self.design_name,
         }
-        if self.setup_name:
-            arguments["setups"] = [self.setup_name]
+        setups = [name for name in [self.setup_name, *self.extra_setups] if name]
+        if setups:
+            arguments["setups"] = list(dict.fromkeys(setups))
         return self._call("finalize_solve", arguments)
 
     def export_touchstone(self, path: Path) -> dict[str, Any]:
@@ -191,7 +178,10 @@ class GuardedAdapter:
         return self._call("export_farfield_report", arguments)
 
     def analyze_setup(self, setup_name: str) -> dict[str, Any]:
-        """Solve an additional setup needed by this run (e.g. far-field setup)."""
+        """Submit one of this run's setups with the resolved solver policy."""
+        distribution = self.solver_settings.get("frequency_distribution")
+        if distribution not in (None, "serial"):
+            raise ValueError("unsupported frequency_distribution in guarded solver settings")
         return self._call(
             "analyze_design",
             {
@@ -200,6 +190,7 @@ class GuardedAdapter:
                 "setup_name": setup_name,
                 "save_before_solve": False,
                 **({"run_token": self.run_token} if self.run_token else {}),
+                **({"frequency_distribution": distribution} if distribution is not None else {}),
                 **({
                     key: value
                     for key, value in (self.solver_settings.get("effective") or {}).items()
