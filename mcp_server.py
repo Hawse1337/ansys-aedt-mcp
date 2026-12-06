@@ -8,8 +8,10 @@ import subprocess
 import sys
 import os
 import re
+import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -106,7 +108,94 @@ GUARD POLICY (fail closed):
 - Do not change antenna geometry or project structure without explicit user approval.
 """
 
-mcp = FastMCP("ansys-aedt-mcp-server", instructions=INSTRUCTIONS)
+DEBUG_INSTRUCTIONS = """AEDT debug MCP for experiments with dedicated AEDT tools.
+Check guard_status for availability and the workspace path. Launch your own AEDT
+through this server and target only its PID or port. Copy projects into the debug
+workspace before opening them and keep outputs there. Validate before solving.
+Dedicated analysis tools do not require a campaign token in this mode. Builder
+approval, campaign administration and arbitrary Python are not available here.
+Turning debug off refuses new work without stopping a submitted solve.
+"""
+
+DEBUG_TOOLS = frozenset({
+    "guard_status", "list_aedt_sessions", "check_aedt_installed", "check_aedt_status",
+    "launch_aedt", "connect_to_aedt", "disconnect_from_aedt", "check_aedt_connection",
+    "release_connection", "get_pyaedt_logs", "list_projects", "list_designs", "open_project",
+    "create_design", "get_project_info", "close_projects", "create_hfss_design", "save_project",
+    "validate_design", "analyze_design", "export_results", "screenshot", "export_config",
+    "clear_aedt", "get_model_info", "get_guidelines_for", "start_analysis",
+    "get_analysis_status", "build_wr90_waveguide", "abort_analysis", "preflight_design",
+    "finalize_solve", "export_farfield_report", "set_infinite_sphere", "export_report_image",
+    "wait_for_solve", "verify_artifacts",
+    "maxwell_assign_coil", "maxwell_assign_winding", "maxwell_add_winding_coils",
+    "maxwell_assign_current", "maxwell_assign_rotate_motion", "maxwell_assign_translate_motion",
+    "maxwell_assign_force", "maxwell_assign_torque", "maxwell_set_eddy_effects",
+    "maxwell_create_setup", "maxwell_assign_length_mesh", "maxwell_get_design_info",
+    "maxwell_get_analysis_status", "maxwell_get_solution_data", "maxwell_create_field_plot",
+})
+
+
+class AedtMCP(FastMCP):
+    operator_debug = False
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        if self.operator_debug:
+            return [tool for tool in tools if tool.name in DEBUG_TOOLS]
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):
+        if not self.operator_debug or name == "guard_status":
+            return await super().call_tool(name, arguments)
+
+        from aedt_debug_mode import constrain_debug_paths, debug_mode_enabled, debug_workspace
+
+        if name not in DEBUG_TOOLS:
+            raise ValueError(f"Tool {name} is unavailable through AEDT debug MCP")
+        if not debug_mode_enabled():
+            raise ValueError("AEDT debug mode is off. Enable it in the desktop approver first.")
+
+        arguments = dict(arguments)
+        if name == "launch_aedt" and arguments.get("install_dir"):
+            raise ValueError("AEDT debug MCP uses the AEDT installation configured by the operator")
+        if name != "launch_aedt" and any(arguments.get(key) is not None for key in ("pid", "port")):
+            target = _target(arguments.get("pid"), arguments.get("port"))
+            if not await asyncio.to_thread(managed_sessions.is_managed, **{target.kind: target.value}):
+                raise ValueError("The selected AEDT session was not launched by this debug MCP")
+        if "machine" in arguments and str(arguments["machine"]).lower() not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("AEDT debug MCP supports only local execution")
+
+        if name == "create_design" and not arguments.get("project_name"):
+            arguments["project_name"] = str(debug_workspace() / f"Project-{uuid.uuid4().hex}.aedt")
+        if name == "build_wr90_waveguide" and not str(arguments.get("output_dir") or "").strip():
+            arguments["output_dir"] = str(debug_workspace() / "WR90_Waveguide")
+        expected_suffixes = None
+        if name == "screenshot":
+            path = Path(arguments.get("path") or "screenshot.jpg")
+            suffixes = {".jpg", ".jpeg"}
+            arguments["path"] = str(path if path.suffix.lower() in suffixes else path.with_suffix(".jpg"))
+            arguments["open_viewer"] = False
+            expected_suffixes = ("path", suffixes)
+        elif name == "export_config" and arguments.get("output"):
+            path = Path(arguments["output"])
+            arguments["output"] = str(path if path.suffix.lower() == ".json" else path.with_suffix(".json"))
+            expected_suffixes = ("output", {".json"})
+        elif name == "save_project":
+            expected_suffixes = ("save_as" if arguments.get("save_as") else "path", {".aedt"})
+        arguments = constrain_debug_paths(arguments)
+        if expected_suffixes:
+            key, suffixes = expected_suffixes
+            destination = arguments.get(key)
+            if destination and Path(destination).suffix.lower() not in suffixes:
+                raise ValueError(f"Use an explicit {' or '.join(sorted(suffixes))} file for {key}")
+        return await super().call_tool(name, arguments)
+
+
+_DEBUG_REQUESTED = __name__ == "__main__" and "--debug" in sys.argv[1:]
+mcp = AedtMCP(
+    "ansys-aedt-mcp-debug" if _DEBUG_REQUESTED else "ansys-aedt-mcp-server",
+    instructions=DEBUG_INSTRUCTIONS if _DEBUG_REQUESTED else INSTRUCTIONS,
+)
 worker_client = WorkerClient()
 session_discovery = SessionDiscovery(worker_client=worker_client)
 aedt_launcher = AedtLauncher(worker_client=worker_client)
@@ -235,10 +324,27 @@ async def _worker_call(
     return result
 
 
+def _visible_sessions() -> list[dict[str, Any]]:
+    if not mcp.operator_debug:
+        return session_discovery.list_sessions()
+    sessions = []
+    for record in managed_sessions.list_managed(prune_dead=False):
+        if record.get("verified") is not True:
+            continue
+        port = record.get("port")
+        sessions.append({
+            "pid": record["pid"],
+            "version": record.get("version"),
+            "configured_grpc_port": port,
+            "listening_ports": [port] if port and managed_sessions.is_managed(port=port) else [],
+        })
+    return sessions
+
+
 @mcp.tool()
 async def list_aedt_sessions() -> dict[str, Any]:
-    """List all detected AEDT processes and listener ports without attaching."""
-    sessions = await asyncio.to_thread(session_discovery.list_sessions)
+    """List available AEDT processes and listener ports without attaching."""
+    sessions = await asyncio.to_thread(_visible_sessions)
     return {"sessions": sessions, "selection_required": True}
 
 
@@ -258,7 +364,10 @@ async def check_aedt_status(
 ) -> dict[str, Any]:
     """Discover AEDT sessions, or probe one explicitly selected target."""
     if pid is None and port is None:
-        sessions = await asyncio.to_thread(session_discovery.list_sessions)
+        sessions = await asyncio.to_thread(_visible_sessions)
+        if mcp.operator_debug:
+            return {"connected": False, "sessions": sessions, "session_count": len(sessions),
+                    "selection_required": bool(sessions), "mode": "debug"}
         return {
             "connected": False,
             "sessions": sessions,
@@ -272,6 +381,19 @@ async def check_aedt_status(
 @mcp.tool()
 async def guard_status() -> dict[str, Any]:
     """Report guard-launched AEDT sessions and flag unmanaged AEDT processes."""
+    if mcp.operator_debug:
+        from aedt_debug_mode import debug_mode_enabled, debug_workspace
+
+        return {
+            "guard": "ansys-aedt-mcp",
+            "mode": "debug",
+            "debug_enabled": debug_mode_enabled(),
+            "workspace": str(debug_workspace()),
+            "sessions": await asyncio.to_thread(_visible_sessions),
+            "enforcement_enabled": False,
+            "allow_unmanaged": False,
+            "arbitrary_code_allowed": False,
+        }
     scan = await asyncio.to_thread(managed_sessions.scan_aedt_processes)
     try:
         from aedt_guard.builders import allowlist_path, load_allowlist
@@ -336,7 +458,7 @@ async def launch_aedt(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Launch an AEDT gRPC session, optionally opening a solver application."""
-    sessions = await asyncio.to_thread(session_discovery.list_sessions)
+    sessions = await asyncio.to_thread(_visible_sessions)
     if sessions and confirm_new_session is False:
         return {
             "launched": False,
@@ -347,7 +469,8 @@ async def launch_aedt(
             ),
             "sessions": sessions,
         }
-    selected_version = version or "2026.1"
+    configured_version = os.environ.get("AEDT_VERSION") if mcp.operator_debug else None
+    selected_version = version or configured_version or "2026.1"
     try:
         result = await asyncio.to_thread(
             aedt_launcher.launch,
@@ -381,11 +504,17 @@ async def launch_aedt(
                        outcome="allowed" if managed_ok else "failed",
                        detail="managed" if managed_ok else "bookkeeping failed")
     if application:
+        application_args = {"app_type": application}
+        if mcp.operator_debug:
+            from aedt_debug_mode import constrain_debug_paths, debug_workspace
+
+            application_args["project_name"] = str(debug_workspace() / f"Project-{uuid.uuid4().hex}.aedt")
+            application_args = constrain_debug_paths(application_args)
         result["application"] = await _worker_call(
             "create_design",
             pid=None,
             port=int(result["port"]),
-            arguments={"app_type": application},
+            arguments=application_args,
             timeout=timeout,
         )
     return result
@@ -2810,7 +2939,7 @@ def aedt_status() -> str:
         {
             "connected": False,
             "selection_required": True,
-            "sessions": session_discovery.list_sessions(),
+            "sessions": _visible_sessions(),
         },
         ensure_ascii=False,
         indent=2,
@@ -2819,11 +2948,44 @@ def aedt_status() -> str:
 
 @mcp.resource("aedt://agent-instructions")
 def agent_instructions() -> str:
-    return INSTRUCTIONS
+    return DEBUG_INSTRUCTIONS if mcp.operator_debug else INSTRUCTIONS
 
 
 def main() -> None:
-    mcp.run()
+    if not _DEBUG_REQUESTED:
+        mcp.run()
+        return
+
+    from aedt_debug_mode import debug_workspace
+
+    global worker_client, session_discovery, aedt_launcher
+    workspace = debug_workspace()
+    workspace.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ansys-aedt-debug-") as temporary:
+        state = Path(temporary)
+        os.environ.update({
+            "AEDT_MCP_STATE_DIR": str(state),
+            "AEDT_GUARD_BUILDERS": str(state / "builders.local.json"),
+            "AEDT_APPROVAL_REQUESTS_DIR": str(state / "approval_requests"),
+            "AEDT_MCP_ALLOW_UNMANAGED": "0",
+            "AEDT_MCP_ALLOW_ARBITRARY_CODE": "0",
+            "AEDT_ALLOW_UNGUARDED": "0",
+            "AEDT_GUARD_ENFORCE": "0",
+            "AEDT_GUARD_ALLOW_CREATE": "1",
+            "AEDT_GUARD_ATTACH_OPEN": "0",
+            "AEDT_GUARD_SEARCH_DIRS": str(workspace),
+            "AEDT_GUARD_NO_DAEMON": "1",
+        })
+        os.environ.pop("AEDT_CAMPAIGN_ROOT", None)
+        worker_client = WorkerClient(python_executable=sys.executable,
+                                     log_dir=state / "worker_logs", working_dir=workspace)
+        session_discovery = SessionDiscovery(worker_client=worker_client)
+        aedt_launcher = AedtLauncher(worker_client=worker_client)
+        mcp.operator_debug = True
+        try:
+            mcp.run(transport="stdio")
+        finally:
+            worker_client.close_all()
 
 
 if __name__ == "__main__":

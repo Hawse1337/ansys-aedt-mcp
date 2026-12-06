@@ -17,6 +17,7 @@ def desktop(tmp_path, monkeypatch):
     monkeypatch.setenv("AEDT_APPROVAL_REQUESTS_DIR", str(requests))
     monkeypatch.setenv("AEDT_APPROVER_UI_CONFIG", str(tmp_path / "ui.json"))
     monkeypatch.setenv("AEDT_MCP_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(gui, "debug_mode_enabled", lambda: False)
     monkeypatch.setattr(gui.ApprovalWatcher, "start", lambda self: None)
     allowlist = tmp_path / "builders.json"
     allowlist.write_text('{"builders":{}}', encoding="utf-8")
@@ -88,6 +89,51 @@ def test_checkbox_confirmation_and_selection_survive_refresh(desktop, monkeypatc
     assert inbox.selected_row()["request_id"] == request["request_id"]
     assert inbox.tree.cget("xscrollcommand") and inbox.tree.cget("yscrollcommand")
     assert str(inbox.split.cget("orient")) == "vertical"
+
+
+def test_debug_mode_requires_confirmation_and_reflects_failed_writes(desktop, monkeypatch):
+    app, _ = desktop
+    saved = False
+    writes = []
+    confirmations = []
+    errors = []
+
+    def save_mode(enabled):
+        nonlocal saved
+        saved = enabled
+        writes.append(enabled)
+
+    def ask(title, message, **options):
+        confirmations.append((title, message, options))
+        return len(confirmations) > 1
+
+    assert app.root.title() == "AEDT Builder Approver"
+    assert not app.debug_mode_var.get()
+    monkeypatch.setattr(gui, "debug_mode_enabled", lambda: saved)
+    monkeypatch.setattr(gui, "set_debug_mode", save_mode)
+    monkeypatch.setattr(gui.messagebox, "askyesno", ask)
+
+    app.debug_check.invoke()
+    assert not app.debug_mode_var.get() and not writes
+    _, message, options = confirmations[0]
+    assert "ansys-aedt-debug" in message and "正在运行的已批准仿真" in message
+    assert options == {"icon": gui.messagebox.WARNING, "default": gui.messagebox.NO, "parent": app.root}
+
+    app.debug_check.invoke()
+    assert app.debug_mode_var.get() and writes == [True]
+
+    def unwritable(_enabled):
+        raise PermissionError("cannot save preference")
+
+    monkeypatch.setattr(gui, "set_debug_mode", unwritable)
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *args, **kw: errors.append(args))
+    app.debug_check.invoke()
+    assert app.debug_mode_var.get() and errors == [("调试模式设置失败", "cannot save preference")]
+
+    monkeypatch.setattr(gui, "set_debug_mode", save_mode)
+    app.debug_check.invoke()
+    assert not app.debug_mode_var.get() and writes == [True, False]
+    assert len(confirmations) == 2 and not app.auto_approval_var.get()
 
 
 def test_auto_diagnostics_match_the_current_request_and_refresh_both_views(desktop, monkeypatch):

@@ -79,8 +79,10 @@ class WorkerClient:
         python_executable: str | Path | None = None,
         log_dir: str | Path | None = None,
         default_timeout: float | None = None,
+        working_dir: str | Path | None = None,
     ) -> None:
         self.worker_script = Path(worker_script or Path(__file__).with_name("pyaedt_worker.py"))
+        self.working_dir = Path(working_dir) if working_dir is not None else self.worker_script.parent
         # a frozen application (PyInstaller) has sys.executable pointing at the application, not
         # at a python interpreter, so the worker cannot be started with it; AEDT_MCP_PYTHON names
         # the interpreter that actually has PyAEDT installed
@@ -225,7 +227,7 @@ class WorkerClient:
         log_handle = log_path.open("a", encoding="utf-8")
         process = subprocess.Popen(
             [str(self.python_executable), str(self.worker_script), "--serve"],
-            cwd=str(self.worker_script.parent),
+            cwd=str(self.working_dir),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=log_handle,

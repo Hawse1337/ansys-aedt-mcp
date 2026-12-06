@@ -99,6 +99,41 @@ sessions. Verify with `codex mcp get ansys-aedt`.
 
 Example files: `examples/clients/codex/config.toml`, `examples/clients/codex/AGENTS.md`.
 
+## Optional AEDT debug entry
+
+Keep the guarded server for Aster and registered Builders. For interactive model development,
+add a second stdio server named `ansys-aedt-debug` with the same Python, script and installation
+paths. Add `--debug` after the script path, and set the installed `AEDT_VERSION`. For example:
+
+```toml
+[mcp_servers."ansys-aedt-debug"]
+command = 'C:\ProgramData\ansys-aedt-mcp\.venv\Scripts\python.exe'
+args = ['-B', 'C:\ProgramData\ansys-aedt-mcp\mcp_server.py', '--debug']
+cwd = 'C:\ProgramData\ansys-aedt-mcp'
+required = false
+startup_timeout_sec = 60
+tool_timeout_sec = 2400
+default_tools_approval_mode = "prompt"
+
+[mcp_servers."ansys-aedt-debug".env]
+AEDT_VERSION = '2023.1'
+AEDT_INSTALL_DIR = 'C:\Program Files\AnsysEM\v231\Win64'
+```
+
+1. Sign in with the Windows account that runs the MCP client. In **AEDT Builder Approver**, enable
+   **调试模式** and confirm the warning. It starts off for accounts that have not enabled it.
+2. Select `ansys-aedt-debug` and call `guard_status` to find that account's debug workspace.
+   Copy the project to the workspace, or create a new project there, then use `launch_aedt` from
+   the debug entry. Use its returned PID or port for subsequent modelling and solving.
+3. Turn off **调试模式** to block new debug operations. Calls already accepted can finish. The
+   normal MCP and running Aster optimizations keep their own sessions, settings and records.
+
+Debug mode offers the standard modelling and simulation tools without approval or run tokens.
+It restricts targets to AEDT sessions launched by that debug connection and file paths to the
+account's debug workspace (on Windows, `%LOCALAPPDATA%\ansys-aedt-mcp\debug-workspace`). It does
+not expose arbitrary Python, Builder approval writes, or campaign administration. Use separate
+Windows accounts with appropriate filesystem access for different users on a shared server.
+
 ## What the client-side rule cannot do
 
 Client instructions are advisory. The guard's managed-session refusal and worker-level arbitrary-code

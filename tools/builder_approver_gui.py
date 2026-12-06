@@ -24,6 +24,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from aedt_debug_mode import debug_mode_enabled, set_debug_mode
 from approval_inbox import decide_request, delete_history, list_history
 from approval_inbox import list_pending as list_pending_requests
 from approval_inbox import pending_dir as approval_pending_dir
@@ -158,6 +159,7 @@ class ApproverApp:
             value=bool(self.ui_config.get("auto_approve_low_risk", False))
         )
         self.auto_approval_status_var = tk.StringVar(value="")
+        self.debug_mode_var = tk.BooleanVar(value=debug_mode_enabled())
         self._auto_skips: dict[tuple, tuple[str, ...]] = {}
         self._auto_scan_error = ""
         self._watch_candidate = ""
@@ -168,7 +170,7 @@ class ApproverApp:
         self.watcher: ApprovalWatcher | None = None
         self._reviewed_request_id: str | None = None
 
-        root.title(f"AEDT Builder 审批中心 · {VERSION}")
+        root.title("AEDT Builder Approver")
         width = min(1240, max(640, root.winfo_screenwidth() - 65))
         height = min(840, max(480, root.winfo_screenheight() - 110))
         root.geometry(f"{width}x{height}")
@@ -687,6 +689,27 @@ class ApproverApp:
         self.root.destroy()
 
     # ---- chrome ------------------------------------------------------
+    def _toggle_debug_mode(self) -> None:
+        enabled = self.debug_mode_var.get()
+        if enabled and not messagebox.askyesno(
+            "确认启用调试模式？",
+            "调试模式仅适用于当前 Windows 账号的 ansys-aedt-debug 入口。"
+            "该入口可直接使用标准建模和仿真工具，无需提交 Aster 审批。\n\n"
+            "调试连接只使用由该连接创建的 AEDT 会话。"
+            "请只在调试自己的项目时启用。已有审批流程和正在运行的已批准仿真会照常继续。\n\n"
+            "确定要启用调试模式吗？",
+            icon=messagebox.WARNING,
+            default=messagebox.NO,
+            parent=self.root,
+        ):
+            self.debug_mode_var.set(debug_mode_enabled())
+            return
+        try:
+            set_debug_mode(enabled)
+        except OSError as exc:
+            messagebox.showerror("调试模式设置失败", str(exc), parent=self.root)
+        self.debug_mode_var.set(debug_mode_enabled())
+
     def _build_header(self, root: tk.Tk) -> None:
         header = tk.Frame(root, bg=NAVY, padx=20, pady=10)
         header.pack(fill="x")
@@ -699,13 +722,16 @@ class ApproverApp:
         brand.pack(side="left")
         tk.Label(brand, text=f"AEDT BUILDER · {VERSION}", font=("Segoe UI", 8, "bold"),
                  bg=NAVY, fg="#9cd8cf").pack(anchor="w")
-        tk.Label(brand, text="审批中心", font=(FONT, 17, "bold"),
+        tk.Label(brand, text="AEDT Builder Approver", font=(FONT, 17, "bold"),
                  bg=NAVY, fg="white").pack(anchor="w")
         self.auto_check = ttk.Checkbutton(header, text="低风险自动审批", style="Header.TCheckbutton",
                                           variable=self.auto_approval_var, command=self._toggle_auto_approval)
         self.auto_check.pack(side="right")
         tk.Label(header, textvariable=self.auto_approval_status_var, bg=NAVY, fg="#a5c9c1",
                  font=(FONT, 9)).pack(side="right", padx=9)
+        self.debug_check = ttk.Checkbutton(header, text="调试模式", style="Header.TCheckbutton",
+                                           variable=self.debug_mode_var, command=self._toggle_debug_mode)
+        self.debug_check.pack(side="right", padx=(0, 12))
         icon_path = asset_path("aedt_builder_approver.ico")
         if icon_path.is_file():
             try:

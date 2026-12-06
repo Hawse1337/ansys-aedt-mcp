@@ -18,6 +18,7 @@ pythonpath = ["."]
 [tool.setuptools]
 packages = ["aedt_guard"]
 py-modules = [
+    "aedt_debug_mode",
     "guard_file_lock",
     "guard_approval_records",
     "guard_builder_preflight",
