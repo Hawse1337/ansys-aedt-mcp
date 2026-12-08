@@ -1,4 +1,5 @@
 """First registrations are assessed as data-only plans with existing operator scope."""
+import ast
 import hashlib
 import json
 import sys
@@ -68,6 +69,44 @@ def test_model_plan_auto_registers_and_retains_strict_policy_for_later_edits(reg
     assert not scan(registry)["approved"]
     assert [r["request_id"] for r in approval_inbox.list_pending()] == [changed["request_id"]]
     assert approval_apply.load_allowlist(registry)["builders"]["geometry"] == entry
+
+
+def test_large_bounded_plan_is_approved_but_unverified_operation_is_reported(registry, tmp_path):
+    declarations = "def run(width_mm=2.0, **kwargs):\n" + "".join(
+        f"    dimension_{i} = width_mm + {i}\n" for i in range(110)
+    )
+    code = declarations + "    return {'width': dimension_109}\n"
+    assert sum(1 for _ in ast.walk(ast.parse(code))) > 600
+    safe, _ = submit(tmp_path, "large_plan", code=code)
+    unsafe, _ = submit(
+        tmp_path, "large_script",
+        code=declarations + "    model = modeler.create_box(dimension_109)\n" + code.splitlines()[-1] + "\n",
+    )
+
+    report = scan(registry)
+
+    assert [row["request_id"] for row in report["approved"]] == [safe["request_id"]]
+    reason, = report["skipped"]
+    assert reason["request_id"] == unsafe["request_id"]
+    assert "第 112 行" in reason["reasons"][0]
+    assert "modeler.create_box()" in reason["reasons"][0]
+
+
+@pytest.mark.parametrize(("statement", "finding"), [
+    ("    return width_mm" + " + 1" * 70 + "\n", "语法嵌套"),
+    ("    repeated_0 = [width_mm, width_mm]\n" + "".join(
+        f"    repeated_{i} = [repeated_{i-1}, repeated_{i-1}]\n" for i in range(1, 12)
+    ) + "    return repeated_11\n", "展开成本"),
+])
+def test_plan_still_bounds_depth_and_expanded_output(registry, tmp_path, statement, finding):
+    row, _ = submit(tmp_path, code="def run(width_mm=2.0, **kwargs):\n" + statement)
+
+    report = scan(registry)
+
+    assert not report["approved"]
+    skipped, = report["skipped"]
+    assert skipped["request_id"] == row["request_id"]
+    assert finding in skipped["reasons"][0]
 
 
 @pytest.mark.parametrize("direct", [False, True])

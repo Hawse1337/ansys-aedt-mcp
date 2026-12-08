@@ -258,8 +258,12 @@ used by automatic approval.
 pending requests every five seconds. It verifies the candidate's hash and validates
 its code and parameter schema before applying an automatic decision.
 
-- **Existing builders** are checked against the approved revision. The scan
-  checks the diff size, imports, top-level definitions and risky operations.
+- **Existing builders** are checked against the exact approved revision and
+  parameter schema. Formatting and comment edits, or changes limited to optional
+  floating-point defaults within already approved finite bounds, can pass with
+  the same schema and unchanged executable code outside those defaults. This path
+  preserves the approved schema without adding values inferred from code. Other
+  edits are assessed for diff size, imports, definitions and risky operations.
 - **New builders** must pass the first-registration checks. The scan accepts a
   restricted set of statically checkable numerical or geometry-planning scripts
   and requires one existing operator authorization to cover the requested
@@ -269,8 +273,11 @@ its code and parameter schema before applying an automatic decision.
   `result.numerical_plan` with `evidence_kind="computed_plan"`.
 
 Requests that need further review remain pending. Select one and look under
-**未自动通过的原因** to see why it was skipped. Automatic approvals appear in the
-history as **自动通过**.
+**未自动通过的原因** to see the first unsupported operation and its source line
+when available. A numerical plan's width alone does not cause rejection. Its
+source size, syntax depth and expression expansion are bounded. A new Builder
+that directly changes an AEDT model or writes files needs a manual first approval.
+Automatic approvals appear in the history as **自动通过**.
 
 ## GUI v11: registered Windows notifications
 

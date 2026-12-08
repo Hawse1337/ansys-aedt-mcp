@@ -236,6 +236,50 @@ def test_low_risk_policy_rejects_new_import(tmp_path: Path, monkeypatch):
     assert any("imports" in reason for reason in reasons)
 
 
+@pytest.mark.parametrize("change, approved", [
+    ("comment", True), ("in_range", True), ("out_of_range", False),
+    ("changed_output", False), ("expanded_schema", False),
+])
+def test_real_builder_update_keeps_previously_approved_operations(tmp_path, monkeypatch, change, approved):
+    source = (
+        "from pathlib import Path\n"
+        "def run(design=None, *, width_mm=2.0, feed='gap', **kwargs):\n"
+        "    if feed == 'prototype':\n"
+        "        width_mm = 1.0\n"
+        "    result = Path(kwargs['outdir']) / 'evidence.txt'\n"
+        "    result.write_text(str(width_mm))\n"
+        "    return {'width_mm': width_mm}\n"
+    )
+    current = _candidate(tmp_path, "approved_model.py", source)
+    registry = _allowlist(tmp_path, current, monkeypatch)
+    data = approval_apply.load_allowlist(registry)
+    data["builders"]["demo"]["params"]["width_mm"] = {"type": "number", "min": 1.0, "max": 5.0}
+    data["builders"]["demo"]["params"]["feed"] = {"type": "enum", "values": ["gap"]}
+    approval_apply.save_allowlist(registry, data)
+    candidates = {
+        "comment": "# Reviewed modelling and output flow.\n" + source,
+        "in_range": source.replace("width_mm=2.0", "width_mm=3.0"),
+        "out_of_range": source.replace("width_mm=2.0", "width_mm=7.0"),
+        "changed_output": source.replace("evidence.txt", "other-file.txt"),
+        "expanded_schema": source.replace("width_mm=2.0", "width_mm=3.0"),
+    }
+    params = [{"name": "width_mm", "type": "number", "max": 9.0}] if change == "expanded_schema" else None
+    path = _candidate(tmp_path, "candidate.py", candidates[change])
+    request, _ = contract.build_request("demo", str(path), "revise modelling preset", new_params=params)
+
+    report = auto_approval.auto_approve_pending(allowlist_path=registry, approved_dir=tmp_path / "approved")
+    if approved:
+        assert [row["request_id"] for row in report["approved"]] == [request["request_id"]]
+        assert report["skipped"] == []
+        updated = approval_apply.load_allowlist(registry)["builders"]["demo"]
+        assert updated["sha256"] == sha256_file(path)
+        assert updated["params"] == data["builders"]["demo"]["params"]
+    else:
+        assert not report["approved"]
+        assert report["skipped"][0]["request_id"] == request["request_id"]
+        assert approval_apply.load_allowlist(registry) == data
+
+
 def test_two_guard_processes_share_one_pending_request(tmp_path, monkeypatch):
     current = _candidate(tmp_path, "current.py", "def run(design=None): return design\n")
     _allowlist(tmp_path, current, monkeypatch)

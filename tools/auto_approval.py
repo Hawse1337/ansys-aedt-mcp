@@ -1,32 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Conservative low-risk auto-approval policy for the approver GUI.
-
-Manual approval stays the default. When the operator enables the GUI switch,
-only candidates that pass every check below are applied automatically:
-
-* candidate hash still matches the request;
-* the file compiles;
-* imports are unchanged;
-* the top-level function/class set is unchanged;
-* no dangerous call/attribute (network, subprocess, eval/exec, file mutation);
-* diff is small;
-* the inferred parameter schema is valid.
-
-Everything else stays pending for human review. Auto-approval is still a
-same-user integrity control, not an OS sandbox: the operator opts in explicitly.
-"""
+"""Review numerical plans and changes to already approved Builders."""
 from __future__ import annotations
 
 import ast
 import difflib
 import hashlib
+import math
 import tempfile
 import sys
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from approval_apply import ApprovalApplyError, apply_request, load_allowlist, merge_schema
 from approval_inbox import list_pending
+from builder_schema import validate_schema
 from registration_policy import ManualReview, PlanChecker, registration_scope
 try:
     from guard_builder_preflight import preflight_candidate
@@ -52,6 +40,7 @@ _DANGEROUS_ATTR_PREFIXES = (
     "sys.modules",
 )
 _MAX_DIFF_LINES = 300
+_SOURCE_INSPECTION = {"__file__", "__code__", "__defaults__", "__kwdefaults__", "getsource", "getsourcelines"}
 
 
 def _call_name(node: ast.AST) -> str:
@@ -112,33 +101,111 @@ def _diff_line_count(before: str, after: str) -> int:
     return sum(1 for line in diff if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
 
 
-def low_risk(request: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Return (safe, reasons). An empty reason list means safe."""
+def _float_literal(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and type(node.value) is float:
+        return node.value
+    if (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub))
+            and isinstance(node.operand, ast.Constant) and type(node.operand.value) is float):
+        return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
+    return None
+
+
+def _uses_source_or_dynamic_code(tree: ast.Module) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node.func) in {"eval", "exec", "compile", "__import__"}:
+            return True
+        if isinstance(node, (ast.Name, ast.Attribute)) and _call_name(node) in _SOURCE_INSPECTION:
+            return True
+    return False
+
+
+def _defaults_in_approved_ranges(before: ast.Module, after: ast.Module, entry: dict[str, Any]) -> bool:
+    """An accepted default is a value the broker could already pass as a float."""
+    name = entry.get("entrypoint", "run")
+    new_tree = deepcopy(after)
+    old_run = [stmt for stmt in before.body if isinstance(stmt, ast.FunctionDef) and stmt.name == name]
+    new_run = [stmt for stmt in new_tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == name]
+    if (len(old_run) != 1 or len(new_run) != 1 or old_run[0].decorator_list
+            or old_run[0].args.posonlyargs or new_run[0].args.posonlyargs):
+        return False
+    old, new = old_run[0].args, new_run[0].args
+    for old_defaults, new_defaults, arguments in ((old.defaults, new.defaults, new.args),
+                                                   (old.kw_defaults, new.kw_defaults, new.kwonlyargs)):
+        if len(old_defaults) != len(new_defaults) or len(arguments) < len(new_defaults):
+            return False
+        offset = len(arguments) - len(new_defaults)
+        for index, (prior, revised) in enumerate(zip(old_defaults, new_defaults)):
+            if revised is None or prior is None:
+                if prior is revised:
+                    continue
+                return False
+            if ast.dump(prior) == ast.dump(revised):
+                continue
+            parameter = arguments[offset + index].arg
+            spec = (entry.get("params") or {}).get(parameter, {})
+            lo, hi = spec.get("min"), spec.get("max")
+            if (parameter in {"port", "project", "outdir"} or spec.get("type") != "number"
+                    or spec.get("required") or type(lo) not in (float, int) or type(hi) not in (float, int)
+                    or not math.isfinite(lo) or not math.isfinite(hi)):
+                return False
+            values = (_float_literal(prior), _float_literal(revised))
+            if not all(value is not None and math.isfinite(value) and lo <= value <= hi for value in values):
+                return False
+            new_defaults[index] = prior
+    return ast.dump(before) == ast.dump(new_tree)
+
+
+def _review_update(
+    request: dict[str, Any], entry: dict[str, Any]
+) -> tuple[dict[str, Any] | None, list[str], bool]:
+    """Assess the candidate bytes and return the schema to recheck before commit."""
     reasons: list[str] = []
     candidate = Path(str(request.get("candidate") or ""))
     if not candidate.is_file():
-        return False, ["candidate file missing"]
+        return None, ["candidate file missing"], False
     expected = str(request.get("candidate_sha256") or "").lower()
     content = candidate.read_bytes()
     if hashlib.sha256(content).hexdigest() != expected:
-        return False, ["candidate changed after request"]
+        return None, ["candidate changed after request"], False
     source = content.decode("utf-8-sig", errors="replace")
     current_path = Path(str(entry.get("script") or ""))
     if not current_path.is_file():
-        return False, ["approved script missing"]
+        return None, ["approved script missing"], False
     current_content = current_path.read_bytes()
     if hashlib.sha256(current_content).hexdigest() != str(entry.get("sha256") or "").lower():
-        return False, ["approved script differs from the allowlist"]
+        return None, ["approved script differs from the allowlist"], False
+    if entry.get("auto_registration_policy"):
+        # A previously admitted plan still uses the positive grammar, even
+        # when a valid numerical revision has a large text diff.
+        return _review_plan(request, entry), [], False
     current = current_content.decode("utf-8-sig", errors="replace")
     try:
-        compile(source, str(candidate), "exec")
+        compile(content, str(candidate), "exec")
     except SyntaxError as exc:
-        return False, ["candidate does not compile: %s" % exc]
+        return None, ["candidate does not compile: %s" % exc], False
     try:
-        tree = ast.parse(source)
-        old_tree = ast.parse(current)
+        tree = ast.parse(content)
+        old_tree = ast.parse(current_content)
     except SyntaxError as exc:
-        return False, ["AST parse failed: %s" % exc]
+        return None, ["AST parse failed: %s" % exc], False
+
+    if (not request.get("new_params") and not request.get("new_enum_values")
+            and not _uses_source_or_dynamic_code(old_tree)
+            and (ast.dump(tree) == ast.dump(old_tree) or _defaults_in_approved_ranges(old_tree, tree, entry))):
+        existing = entry.get("params", {})
+        errors = validate_schema(existing)
+        if errors:
+            return None, ["schema invalid: %s" % "; ".join(errors)], False
+        # Source inference suggests all branches it finds, including choices
+        # deliberately left out of the manually approved contract.
+        return existing, [], True
+
+    with tempfile.TemporaryDirectory() as directory:
+        snapshot = Path(directory) / "candidate.py"
+        snapshot.write_bytes(content)
+        merged, _, errors = merge_schema(entry, snapshot, request)
+    if errors:
+        return None, ["schema invalid: %s" % "; ".join(errors)], False
     old_imports = _imports(old_tree)
     new_imports = _imports(tree)
     added_imports = sorted(new_imports - old_imports)
@@ -156,10 +223,16 @@ def low_risk(request: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, list
     changed = _diff_line_count(current, source)
     if changed > _MAX_DIFF_LINES:
         reasons.append("diff too large: %d changed lines" % changed)
-    merged, _changes, errors = merge_schema(entry, candidate, request)
-    if errors:
-        reasons.append("schema invalid: %s" % "; ".join(errors))
-    return (not reasons), reasons
+    return merged, reasons, False
+
+
+def low_risk(request: dict[str, Any], entry: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Return (safe, reasons). An empty reason list means safe."""
+    try:
+        _, reasons, _ = _review_update(request, entry)
+    except ManualReview as exc:
+        return False, [str(exc)]
+    return not reasons, reasons
 
 
 def _review_plan(request, entry):
@@ -190,7 +263,10 @@ def _review_plan(request, entry):
         missing = sorted(set(params) - declared)
         if missing:
             raise ManualReview("以下参数需要显式申报：" + "、".join(missing))
-        PlanChecker(params).check(content)
+        try:
+            PlanChecker(params).check(content)
+        except ManualReview as exc:
+            raise ManualReview(f"{exc}。自动登记只支持无工程或文件副作用的数值方案。") from exc
     return params
 
 
@@ -214,6 +290,7 @@ def auto_approve_pending(
             entry = builders.get(builder_id)
             scope = None
             params = None
+            preserve_schema = False
             if request.get("request_type") == "new_builder":
                 scope = registration_scope(builders, request)
                 params = _review_plan(request, None)
@@ -222,12 +299,10 @@ def auto_approve_pending(
                     raise ManualReview("unknown builder")
                 if (request.get("request_type") or "builder_change") not in ("builder_change", "schema_only"):
                     raise ManualReview("请求类型未知，请人工审查")
-                safe, reasons = low_risk(request, entry)
-                if not safe:
+                params, reasons, preserve_schema = _review_update(request, entry)
+                if reasons:
                     skipped.append({**identity, "reasons": reasons})
                     continue
-                if entry.get("auto_registration_policy"):
-                    params = _review_plan(request, entry)
             result = apply_request(
                 request,
                 allowlist_path=allowlist_path,
@@ -238,6 +313,7 @@ def auto_approve_pending(
                 expected_entry=entry,
                 expected_params=params,
                 registration_scope=scope,
+                preserve_schema=preserve_schema,
             )
         except (ApprovalApplyError, ManualReview) as exc:
             skipped.append({**identity, "reasons": [str(exc)]})

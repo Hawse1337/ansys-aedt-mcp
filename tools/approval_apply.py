@@ -227,6 +227,7 @@ def apply_request(
     expected_entry: dict | None = None,
     expected_params: dict | None = None,
     registration_scope: tuple[str, dict] | None = None,
+    preserve_schema: bool = False,
 ) -> dict[str, Any]:
     """Approve one request atomically; never called by the guard itself."""
     if str(request.get("status") or "") != "pending":
@@ -256,6 +257,12 @@ def apply_request(
         raise ApprovalApplyError("candidate changed after the request was created")
     data = load_allowlist(allowlist_path)
     entry = data["builders"].get(builder_id)
+    if preserve_schema and (
+        not auto_approved or expected_entry is None or expected_params is None
+        or request.get("new_params") or request.get("new_enum_values")
+        or request.get("request_type") == "new_builder"
+    ):
+        raise ApprovalApplyError("preserving schema requires an assessed existing Builder without schema changes")
     if str(request.get("request_type") or "") == "new_builder":
         if isinstance(entry, dict):
             raise ApprovalApplyError("builder %r is already registered" % builder_id)
@@ -339,7 +346,11 @@ def apply_request(
         raise ApprovalApplyError("builder entry changed since review")
     previous_entry = dict(entry)
     target = stage_script(candidate, approved_dir, builder_id, expected_candidate)
-    merged, changes, errors = merge_schema(entry, target, request)
+    if preserve_schema:
+        merged = entry.get("params", {})
+        changes, errors = [], validate_schema(merged)
+    else:
+        merged, changes, errors = merge_schema(entry, target, request)
     if expected_params is not None and expected_params != merged:
         raise ApprovalApplyError("parameter schema changed since review")
     if errors:

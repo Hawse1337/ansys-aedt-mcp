@@ -13,6 +13,9 @@ _BUILTINS = {"abs", "float", "min", "max", "round"}
 _CONSTANTS = {"pi", "e", "tau"}
 _TYPES = {"float", "int", "bool", "str", "dict", "list", "tuple"}
 _RUNTIME = {"project", "port", "outdir"}
+_MAX_PLAN_BYTES = 32_768
+_MAX_AST_DEPTH = 64
+_MAX_EXPRESSION_COST = 1000
 
 
 class ManualReview(ValueError):
@@ -91,6 +94,20 @@ def _literal(node):
             and isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, float))
 
 
+def _at(node, message):
+    line = getattr(node, "lineno", None)
+    return ManualReview("第 %d 行：%s" % (line, message) if line is not None else message)
+
+
+def _call_label(function):
+    parts = []
+    while isinstance(function, ast.Attribute):
+        parts.append(function.attr)
+        function = function.value
+    parts.append(function.id if isinstance(function, ast.Name) else type(function).__name__)
+    return ".".join(reversed(parts))[:160]
+
+
 class PlanChecker:
     """Check a small positive grammar. No candidate names are looked up or called."""
     def __init__(self, params):
@@ -100,11 +117,17 @@ class PlanChecker:
         self.kwargs = None
 
     def check(self, source):
-        if len(source) > 32_768:
-            raise ManualReview("脚本较大，请人工审查首次注册")
+        if len(source) > _MAX_PLAN_BYTES:
+            raise ManualReview("候选文件超过 32 KiB，请人工审查")
         tree = ast.parse(source)
-        if sum(1 for _ in ast.walk(tree)) > 600:
-            raise ManualReview("脚本结构较复杂，请人工审查")
+        # Width alone does not make an operation risky. Bound depth before the
+        # recursive check, then let the grammar classify every operation.
+        stack = [(tree, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > _MAX_AST_DEPTH:
+                raise _at(node, "语法嵌套超过 %d 层，请将表达式拆成独立的中间变量" % _MAX_AST_DEPTH)
+            stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
         env = {}
         run = None
         for stmt in tree.body:
@@ -117,8 +140,12 @@ class PlanChecker:
                     if alias.name != "math" or alias.asname:
                         raise ManualReview("第 %d 行：依赖 %s 需要人工审查" % (stmt.lineno, alias.name))
                     self.math = True
-            elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and all(not a.asname for a in stmt.names):
+            elif isinstance(stmt, ast.ImportFrom):
                 names = {a.name for a in stmt.names}
+                if stmt.level or any(a.asname for a in stmt.names):
+                    module = "." * stmt.level + (stmt.module or "")
+                    raise _at(stmt, "依赖 %s（%s）需要人工审查。自动注册仅支持绝对导入且不使用别名"
+                              % (module, "、".join(sorted(names))))
                 if stmt.module == "__future__" and names == {"annotations"}:
                     continue
                 if stmt.module != "math" or not names <= _MATH | _CONSTANTS:
@@ -128,35 +155,45 @@ class PlanChecker:
             elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and _literal(stmt.value):
                 self._bind(stmt.targets[0], self._expr(stmt.value, env), env)
             else:
-                raise ManualReview("模块仅可声明常量、导入已核准的数学函数并定义 run")
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                    operation = "调用 %s()" % _call_label(stmt.value.func)
+                elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    operation = "函数 %s()" % stmt.name
+                elif isinstance(stmt, ast.ClassDef):
+                    operation = "类 %s" % stmt.name
+                else:
+                    operation = type(stmt).__name__
+                raise _at(stmt, "模块级操作 %s 需要人工审查。模块仅可声明常量、导入已核准的数学函数并定义 run"
+                          % operation)
         if run is None or run.decorator_list or run.args.vararg or run.args.posonlyargs or getattr(run, "type_params", []):
-            raise ManualReview("必须提供普通的 run 入口，支持守卫传入的关键字参数")
+            raise _at(run, "必须提供普通的 run 入口，支持守卫传入的关键字参数")
         args = run.args.args + run.args.kwonlyargs
         self.kwargs = run.args.kwarg.arg if run.args.kwarg else None
         names = {arg.arg for arg in args}
         if not self.kwargs and not _RUNTIME <= names:
-            raise ManualReview("run 需要接收 port、project、outdir 或 **kwargs")
+            raise _at(run, "run 需要接收 port、project、outdir 或 **kwargs")
         if names - _RUNTIME - set(self.params) or (set(self.params) - names and not self.kwargs):
-            raise ManualReview("run 的参数与申报的参数表不一致")
+            raise _at(run, "run 的参数与申报的参数表不一致")
         annotations = [run.returns] + [a.annotation for a in args]
         if run.args.kwarg:
             annotations.append(run.args.kwarg.annotation)
-        if any(a is not None and not (isinstance(a, ast.Name) and a.id in _TYPES) for a in annotations):
-            raise ManualReview("复杂类型注解需要人工审查")
+        for annotation in annotations:
+            if annotation is not None and not (isinstance(annotation, ast.Name) and annotation.id in _TYPES):
+                raise _at(annotation, "这类类型注解需要人工审查。请使用 float、int 等简单注解")
         defaults = ([None] * (len(run.args.args) - len(run.args.defaults)) + run.args.defaults
                     + run.args.kw_defaults)
         for arg, default in zip(args, defaults):
             if default is not None and not _literal(default):
-                raise ManualReview("run 的默认参数仅可使用简单常量")
+                raise _at(default, "run 的默认参数仅可使用简单常量")
             numeric = self.params.get(arg.arg, {}).get("type") == "number" or arg.arg == "port"
             if default is not None and not self._expr(default, env)[0]:
                 numeric = False
-            self._bind(ast.Name(id=arg.arg), (numeric, 1), env)
+            self._bind(ast.copy_location(ast.Name(id=arg.arg), arg), (numeric, 1), env)
         if self.kwargs:
-            self._bind(ast.Name(id=self.kwargs), (False, 1), env)
+            self._bind(ast.copy_location(ast.Name(id=self.kwargs), run.args.kwarg), (False, 1), env)
         self._statements(run.body, env)
         if not any(isinstance(n, ast.Return) for n in ast.walk(run)):
-            raise ManualReview("run 需要返回模型数据")
+            raise _at(run, "run 需要返回模型数据")
 
     @staticmethod
     def _docstring(stmt):
@@ -165,7 +202,7 @@ class PlanChecker:
     def _bind(self, target, value, env):
         if (not isinstance(target, ast.Name) or target.id.startswith("__") or target.id in env
                 or target.id in _MATH | _BUILTINS | _CONSTANTS | _TYPES | {"math", "run"}):
-            raise ManualReview("变量名重用或赋值目标需要人工审查")
+            raise _at(target, "变量名重用或赋值目标需要人工审查，请使用新的局部变量")
         env[target.id] = value
 
     def _statements(self, statements, env):
@@ -181,7 +218,16 @@ class PlanChecker:
                 self._statements(stmt.body, env.copy())
                 self._statements(stmt.orelse, env.copy())
             else:
-                raise ManualReview("语句 %s 需要人工审查" % type(stmt).__name__)
+                if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                    raise _at(stmt, "独立调用 %s() 需要人工审查。数值方案仅可使用计算结果" %
+                              _call_label(stmt.value.func))
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    names = ", ".join(alias.name for alias in stmt.names)
+                    module = "%s 中的 " % stmt.module if isinstance(stmt, ast.ImportFrom) and stmt.module else ""
+                    raise _at(stmt, "run 内的导入（%s%s）需要人工审查，请在模块顶部导入已核准的数学函数" %
+                              (module, names))
+                raise _at(stmt, "语句 %s 需要人工审查。数值方案的 run 仅可赋值、条件判断或返回数据" %
+                          type(stmt).__name__)
 
     def _expr(self, node, env):
         # Track expression expansion as well as numeric types. This also limits
@@ -191,14 +237,14 @@ class PlanChecker:
         factor = 1
         if isinstance(node, ast.Constant) and _literal(node):
             if type(node.value) is int and node.value.bit_length() > 64:
-                raise ManualReview("整数常量过大，请人工审查")
+                raise _at(node, "整数常量超过 64 位，请人工审查")
             return type(node.value) in (int, float), 1
         if isinstance(node, ast.Name):
             if node.id in env:
                 return env[node.id]
             if node.id in self.imported & _CONSTANTS:
                 return True, 1
-            raise ManualReview("未授权的名称 %s" % node.id)
+            raise _at(node, "未授权的名称 %s，请使用已申报的参数或局部变量" % node.id)
         if isinstance(node, ast.Attribute) and self._math_member(node) in _CONSTANTS:
             return True, 1
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub, ast.Not)):
@@ -207,11 +253,11 @@ class PlanChecker:
                 return False, value[1]
             if value[0]:
                 return value
-            raise ManualReview("仅支持对数值执行算术运算")
+            raise _at(node, "仅支持对数值执行算术运算")
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
             if isinstance(node.op, ast.Pow):
                 if not isinstance(node.right, ast.Constant) or type(node.right.value) is not int or not 0 <= node.right.value <= 4:
-                    raise ManualReview("仅支持 0 至 4 的常量指数")
+                    raise _at(node, "仅支持 0 至 4 的常量指数")
                 factor = max(1, node.right.value)
             numeric = True
             children = [node.left, node.right]
@@ -219,9 +265,10 @@ class PlanChecker:
             name = node.func.id if isinstance(node.func, ast.Name) else self._math_member(node.func)
             permitted = (_BUILTINS | self.imported & _MATH) if isinstance(node.func, ast.Name) else _MATH
             if not name or name not in permitted or node.keywords:
-                raise ManualReview("函数调用需要人工审查，仅支持已核准的数值函数")
+                raise _at(node, "调用 %s() 需要人工审查，仅支持已核准的数值函数和位置参数" %
+                          _call_label(node.func))
             if not node.args:
-                raise ManualReview("数值函数需要参数")
+                raise _at(node, "数值函数 %s() 需要参数" % name)
             numeric = True
             children = node.args
         elif isinstance(node, (ast.List, ast.Tuple)):
@@ -234,23 +281,23 @@ class PlanChecker:
             test = self._expr(node.test, env)
             yes = self._expr(node.body, env)
             no = self._expr(node.orelse, env)
-            return yes[0] and no[0], self._cost(test[1] + yes[1] + no[1])
+            return yes[0] and no[0], self._cost(test[1] + yes[1] + no[1], node)
         elif (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
                 and node.value.id == self.kwargs and isinstance(node.slice, ast.Constant)
                 and isinstance(node.slice.value, str) and node.slice.value in set(self.params) | _RUNTIME):
             name = node.slice.value
             return self.params.get(name, {}).get("type") == "number" or name == "port", 1
         else:
-            raise ManualReview("表达式 %s 需要人工审查" % type(node).__name__)
+            raise _at(node, "表达式 %s 需要人工审查，请将逻辑改为支持的数值表达式" % type(node).__name__)
         values = [self._expr(child, env) for child in children]
         if numeric and not all(value[0] for value in values):
-            raise ManualReview("仅支持对已声明的数值执行数学运算")
-        return numeric, self._cost(1 + factor * sum(cost for _, cost in values))
+            raise _at(node, "仅支持对已声明的数值执行数学运算")
+        return numeric, self._cost(1 + factor * sum(cost for _, cost in values), node)
 
     @staticmethod
-    def _cost(amount):
-        if amount > 1000:
-            raise ManualReview("表达式展开后过大，请人工审查")
+    def _cost(amount, node):
+        if amount > _MAX_EXPRESSION_COST:
+            raise _at(node, "表达式展开成本超过 %d，请减少重复引用或缩减输出数据" % _MAX_EXPRESSION_COST)
         return amount
 
     def _math_member(self, node):
