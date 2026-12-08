@@ -109,6 +109,27 @@ def test_plan_still_bounds_depth_and_expanded_output(registry, tmp_path, stateme
     assert finding in skipped["reasons"][0]
 
 
+def test_aedt_review_explains_project_operations_before_hash_import(registry, tmp_path):
+    code = (
+        "from hashlib import sha256\n"
+        "from ansys.aedt.core import Hfss\n"
+        "def run(width_mm=2.0, **kwargs):\n"
+        "    hfss = Hfss()\n"
+        "    hfss.modeler.create_box([0, 0, 0], [width_mm, 1, 1])\n"
+        "    hfss.save_project()\n"
+        "    return {'width': width_mm}\n"
+    )
+    request, _ = submit(tmp_path, code=code)
+    report = scan(registry)
+    assert not report["approved"]
+    skip, = report["skipped"]
+    assert skip["request_id"] == request["request_id"]
+    reason, = skip["reasons"]
+    assert "第 5 行" in reason and "hfss.modeler.create_box" in reason
+    assert "第 6 行" in reason and "hfss.save_project" in reason
+    assert "hashlib" not in reason
+
+
 @pytest.mark.parametrize("direct", [False, True])
 def test_manual_review_promotes_an_automatically_registered_plan(registry, tmp_path, direct):
     submit(tmp_path)

@@ -108,6 +108,36 @@ def _call_label(function):
     return ".".join(reversed(parts))[:160]
 
 
+def _aedt_project_actions(tree):
+    """Find concrete operations to show when a numerical plan is rejected."""
+    nodes = list(ast.walk(tree))
+    modules = [node.module or "" for node in nodes if isinstance(node, ast.ImportFrom)]
+    modules.extend(alias.name for node in nodes if isinstance(node, ast.Import) for alias in node.names)
+    if not any(name == root or name.startswith(root + ".")
+               for name in modules for root in ("ansys.aedt", "pyaedt")):
+        return []
+
+    saves = {"save_project", "SaveAs"}
+    edits = {"create_box", "create_cylinder", "create_polyline", "create_setup",
+             "assign_perfect_e", "assign_radiation_boundary_to_faces"}
+    first = {}
+    for call in nodes:
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        method = call.func.attr
+        if method in saves:
+            label = "保存 AEDT 工程"
+        elif method in edits:
+            label = "修改 AEDT 模型"
+        else:
+            continue
+        item = (call.lineno, _call_label(call.func))
+        if label not in first or item < first[label]:
+            first[label] = item
+    findings = sorted(first.items(), key=lambda row: row[1])
+    return [f"第 {line} 行 {label}（{call}）" for label, (line, call) in findings]
+
+
 class PlanChecker:
     """Check a small positive grammar. No candidate names are looked up or called."""
     def __init__(self, params):
@@ -128,6 +158,15 @@ class PlanChecker:
             if depth > _MAX_AST_DEPTH:
                 raise _at(node, "语法嵌套超过 %d 层，请将表达式拆成独立的中间变量" % _MAX_AST_DEPTH)
             stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+        try:
+            self._check_module(tree)
+        except ManualReview as exc:
+            actions = _aedt_project_actions(tree)
+            if actions:
+                raise ManualReview("脚本包含 AEDT 工程操作：" + "；".join(actions) + "。此类操作首次登记需人工审批") from exc
+            raise
+
+    def _check_module(self, tree):
         env = {}
         run = None
         for stmt in tree.body:
@@ -138,7 +177,7 @@ class PlanChecker:
             elif isinstance(stmt, ast.Import):
                 for alias in stmt.names:
                     if alias.name != "math" or alias.asname:
-                        raise ManualReview("第 %d 行：依赖 %s 需要人工审查" % (stmt.lineno, alias.name))
+                        raise _at(stmt, "数值方案暂不支持导入 %s" % alias.name)
                     self.math = True
             elif isinstance(stmt, ast.ImportFrom):
                 names = {a.name for a in stmt.names}
@@ -149,8 +188,7 @@ class PlanChecker:
                 if stmt.module == "__future__" and names == {"annotations"}:
                     continue
                 if stmt.module != "math" or not names <= _MATH | _CONSTANTS:
-                    raise ManualReview("第 %d 行：依赖 %s（%s）需要人工审查" %
-                                       (stmt.lineno, stmt.module, "、".join(sorted(names))))
+                    raise _at(stmt, "数值方案暂不支持从 %s 导入 %s" % (stmt.module, "、".join(sorted(names))))
                 self.imported.update(names)
             elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and _literal(stmt.value):
                 self._bind(stmt.targets[0], self._expr(stmt.value, env), env)
