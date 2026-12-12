@@ -75,6 +75,7 @@ Boundary and excitation guidance:
 """,
     "postprocessing": """
 Postprocessing guidance:
+- Use export_saved_results for archived HFSS data, geometry, settings, images and reports. Use export_saved_fields for complex E/H at XYZ points. For open designs, use export_results, export_farfield_report, export_report_image, export_config or screenshot. No Builder approval is needed for these exports.
 - Request quantities tied to the engineering question and record setup, sweep, variation, phase/time, and coordinate system.
 - Export numerical data in addition to screenshots.
 - Check convergence, balances, extrema locations, interpolation choices, and units; retain AEDT/PyAEDT logs and solver messages.

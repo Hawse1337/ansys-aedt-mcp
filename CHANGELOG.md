@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.8.2 - 2026-12-12
+
+- Export saved complex HFSS fields and batches of CAD, configuration, reports,
+  plots, network data and solver records from isolated project copies. Verify
+  the source and artifact hashes without starting a new solve.
+- Read multi-frequency far-field cuts directly from solved data. Preserve
+  complex values in solution tables and check open-project export identity.
+- Redirect recognizable export-only proposals to dedicated MCP tools before
+  queueing a new Builder. This does not approve or execute the proposed code.
+- Add an opt-in per-user debug endpoint and workspace. Disabling it preserves
+  active solves. Improve review of numerical plans and low-risk Builder edits,
+  and explain why remaining requests need operator review.
+- Support native blocking HFSS analysis on AEDT 2023 R1 and optional serial
+  sweep execution. Retain the default version and solver policy.
 
 - Give each completed approved-Builder execution a nonempty run ID shared by
   its response and provenance record. Include the approved script and source

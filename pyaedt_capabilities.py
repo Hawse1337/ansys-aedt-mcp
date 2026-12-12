@@ -41,6 +41,12 @@ class CapabilityError(ValueError):
     pass
 
 
+def _check_export_destination(path: Path) -> None:
+    if any(part.lower().endswith((".aedt", ".aedt.lock", ".aedt.auto", ".aedtresults", ".aedb"))
+           for part in path.parts):
+        raise CapabilityError("Export to a separate file outside the AEDT project and native results")
+
+
 def require_idle_desktop(desktop):
     """Read native desktop-wide solver status immediately before a close."""
     try:
@@ -1254,10 +1260,30 @@ class OfficialCapabilities:
             "resource_adjustments": adjustments,
         }
 
+    def _resolve_export_app(self, desktop, project, design):
+        """Bind an open export to its actual file, including same-name projects."""
+        expected = None
+        if project and (project.lower().endswith((".aedt", ".aedb")) or "/" in project or "\\" in project):
+            requested = Path(project).expanduser()
+            if not requested.exists():
+                raise CapabilityError("The requested export project path does not exist")
+            expected = requested.resolve(strict=True)
+            project = expected.stem
+        app = self._resolve_app(desktop, project, design)
+        if ((project and getattr(app, "project_name", None) != project)
+                or (design and getattr(app, "design_name", None) != design)):
+            raise CapabilityError("The selected export project or design does not match the requested target")
+        if expected is not None:
+            actual = getattr(app, "project_file", None)
+            if not actual or Path(actual).resolve() != expected:
+                raise CapabilityError("The open project path does not match the requested export path")
+        return app
+
     def _export_results(self, desktop, target, arguments, connection_kwargs):
         output = str(
             Path(_required_text(arguments, "output_path")).expanduser().resolve()
         )
+        _check_export_destination(Path(output))
         export_type = _optional_text(arguments, "export_type", "touchstone").lower()
         setup_name = _optional_text(arguments, "setup_name") or None
         sweep_name = _optional_text(arguments, "sweep_name") or None
@@ -1271,7 +1297,11 @@ class OfficialCapabilities:
             raise CapabilityError(
                 "export_type must be touchstone, profile, convergence, or mesh"
             )
-        app = self._resolve_app(desktop, None, None)
+        project = _optional_text(arguments, "project_name") or None
+        design = _optional_text(arguments, "design_name") or None
+        app = self._resolve_export_app(desktop, project, design)
+        if sweep_name and export_type != "touchstone":
+            raise CapabilityError("sweep_name is only used for Touchstone export")
         if export_type != "touchstone" and not setup_name:
             get_setups = getattr(app, "get_setups", None)
             setups = list(get_setups()) if callable(get_setups) else []
@@ -1387,6 +1417,7 @@ class OfficialCapabilities:
         output = Path(raw_path).expanduser().resolve()
         if output.suffix.lower() not in {".jpg", ".jpeg"}:
             output = output.with_suffix(".jpg")
+        _check_export_destination(output)
         resolution = _optional_text(arguments, "resolution", "1080p") or "1080p"
         if resolution not in {"1080p", "4k"}:
             raise CapabilityError("resolution must be 1080p or 4k")
@@ -1396,16 +1427,35 @@ class OfficialCapabilities:
         project = _optional_text(arguments, "project") or None
         design = _optional_text(arguments, "design") or None
         open_viewer = _boolean(arguments, "open_viewer", True)
-        app = self._resolve_app(desktop, project, design)
+        app = self._resolve_export_app(desktop, project, design)
         width, height = (3840, 2160) if resolution == "4k" else (1920, 1080)
         output.parent.mkdir(parents=True, exist_ok=True)
-        app.post.export_model_picture(
-            full_name=str(output),
-            width=width,
-            height=height,
-        )
-        if not output.is_file():
-            raise RuntimeError(f"screenshot file was not created: {output}")
+        plot_name = _optional_text(arguments, "plot_name") or None
+        if plot_type == "model" and plot_name:
+            raise CapabilityError("Specify field or mesh for a named plot")
+        if plot_type != "model" and not plot_name:
+            raise CapabilityError("Select an existing field or mesh plot by plot_name")
+        # A failed render must never return the previous capture as new data.
+        descriptor, name = tempfile.mkstemp(suffix=output.suffix, dir=output.parent)
+        os.close(descriptor)
+        pending = Path(name)
+        try:
+            if getattr(app, "design_type", None) == "HFSS":
+                from aedt_guard.design_exports import export_hfss_image
+
+                export_hfss_image(app, pending, width=width, height=height, plot_name=plot_name)
+            elif plot_name:
+                raise CapabilityError("Named plot capture requires an HFSS design")
+            else:
+                result = app.post.export_model_picture(full_name=name, width=width, height=height)
+                if result is False:
+                    raise RuntimeError("PyAEDT failed to render the requested image")
+            if not pending.is_file() or not pending.stat().st_size:
+                raise RuntimeError(f"screenshot file was not created: {output}")
+            data = pending.read_bytes()
+            os.replace(pending, output)
+        finally:
+            pending.unlink(missing_ok=True)
         viewer_error = _open_viewer(output) if open_viewer else None
         return {
             "target": self._target(target),
@@ -1415,7 +1465,7 @@ class OfficialCapabilities:
             "plot_type": plot_type,
             "resolution": resolution,
             "mime_type": "image/jpeg",
-            "data_base64": base64.b64encode(output.read_bytes()).decode("ascii"),
+            "data_base64": base64.b64encode(data).decode("ascii"),
             "viewer_opened": bool(open_viewer and viewer_error is None),
             "viewer_error": viewer_error,
         }
@@ -1425,12 +1475,13 @@ class OfficialCapabilities:
         project = _optional_text(arguments, "project") or None
         design = _optional_text(arguments, "design") or None
         overwrite = _boolean(arguments, "overwrite", False)
-        app = self._resolve_app(desktop, project, design)
+        app = self._resolve_export_app(desktop, project, design)
         temporary = False
         if output:
             target_path = Path(output).expanduser().resolve()
             if target_path.suffix.lower() != ".json":
                 target_path = target_path.with_suffix(".json")
+            _check_export_destination(target_path)
         else:
             descriptor, temporary_name = tempfile.mkstemp(suffix=".json")
             os.close(descriptor)

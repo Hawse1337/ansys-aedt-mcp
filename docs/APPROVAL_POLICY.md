@@ -1,4 +1,4 @@
-# Builder approval policy (v1.5)
+# Builder approval policy
 
 This document defines when an approval is legitimate and how the guard/agent must
 behave. The goal is to stop using operator approval as a debugging or polling loop.
@@ -9,24 +9,53 @@ Approval is for:
 
 - new builder code / geometry / port behaviour;
 - new builder parameters or enum values;
-- a new fixed guard capability.
+- additional custom code outside the fixed interfaces.
 
 Approval is **not** for:
 
 - choosing a parameter value already allowed by the schema;
 - changing frequency, image size, plot selection, cut or report name;
 - exporting an existing saved report (`export_report_image(..., report_name=...)`);
+- sampling complex E/H from an existing HFSS solution, including a different archived
+  project, frequency, component or set of points (`export_saved_fields`);
 - re-running an approved builder;
 - recovering an orphan AEDT session (use `disconnect_from_aedt(close_desktop=true)`).
 
 The following fixed tools are zero-approval:
 
+- [`export_saved_results`](../README.md#batch-export-without-builder-approval)
+  (batch exports of archived HFSS design data, CAD, model images, results,
+  field plots, far-field cuts, reports and complex solution tables);
+- `export_results` (Touchstone, solver profile, convergence and mesh statistics);
+- `export_config` (design settings);
 - `export_report_image` (3D / E / H; `report_name` for saved reports; custom
   `report_specs` / `overlay_specs`);
 - `set_infinite_sphere` (far-field sampling ranges only; no FEM re-solve);
-- `export_farfield_report` (CSV cuts);
-- `screenshot` (model view);
+- `export_farfield_report` (multi-frequency CSV cuts and full-sphere data);
+- `export_saved_fields` (complex Cartesian E/H samples on an isolated project copy);
+- `screenshot` (model view or named HFSS plot);
 - `run_approved_builder` with parameters already in the schema.
+
+For near fields, prepare the sampling coordinates as data and use
+[`export_saved_fields`](../README.md#saved-complex-hfss-fields) directly.
+Compute phase, power flow and other derived quantities from the exported values
+offline. The tool takes no Python code. A custom Builder that changes the design,
+starts a solve or performs additional scripting still follows the Builder policy.
+
+### When a proposed Builder only exports data
+
+The MCP checks new `run` candidates for recognizable export calls before opening
+an approval request. A `use_export_tool` response means no request was submitted
+and no script was approved or executed. Follow `next_tool` and supply only its
+typed data. Do not execute the proposed file. The suggestion never grants access
+to Python, even if the classifier is wrong. The user's automatic approval toggle
+and debug mode have no bearing on this flow.
+
+Mixed actions keep normal review. If a custom capability falls outside the
+fixed tools, `submit_custom_builder=True` sends the original candidate through
+normal preflight and approval. Saving a project, keeping a newly created plot,
+changing a sweep or sphere and solving again are distinct actions. A missing
+field or frequency is a failed export and does not authorize these actions.
 
 ## 2. Server-side preflight is mandatory
 

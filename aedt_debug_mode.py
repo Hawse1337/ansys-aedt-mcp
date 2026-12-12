@@ -10,7 +10,7 @@ from typing import Any
 
 _ENABLED = b"enabled\n"
 _PATH_ARGUMENTS = frozenset({
-    "project_path", "path", "save_as", "output", "output_path", "output_dir", "acf_file",
+    "project_path", "path", "save_as", "output", "output_path", "output_dir", "acf_file", "points_file",
 })
 
 

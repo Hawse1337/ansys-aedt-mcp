@@ -43,6 +43,7 @@ from aedt_guard.archive import (
 )
 from aedt_guard.audit import summarize as audit_summary
 from aedt_guard.sim import CampaignRunner, hard_results, last_stage, named_metrics
+from aedt_guard.saved_results import ExportBatch, FarFieldExport, parse_batch
 from aedt_guard.tokens import issue_token, revoke_token
 from aedt_guidelines import get_guidelines
 from aedt_installation import check_aedt_installation
@@ -102,6 +103,12 @@ GUARD POLICY (fail closed):
   AEDT_GUARD_ALLOW_CREATE, AEDT_GUARD_ATTACH_OPEN or AEDT_GUARD_SEARCH_DIRS yourself; those
   are human operator decisions in the client configuration, not autonomous defaults.
 - Call guard_status before a measured run; report scan.unmanaged and scan.enforcement.
+- Use export_saved_results for read-only HFSS export batches (CAD, settings, images,
+  field plots, tables, S parameters, mesh, convergence, far fields). Use export_saved_fields
+  for E/H point samples. For open designs use export_results, export_farfield_report,
+  export_report_image, export_config or screenshot. No Builder or debug mode is needed.
+  Supply sampling grids and variations as data. Never request Builder approval for an
+  export these tools support. Missing saved data does not authorize a new solve.
 - For repeated modelling runs, prefer run_approved_builder: the operator-approved builder and
   typed parameters are the autonomous path; it does not require per-run arbitrary-code opt-in.
 - Do not edit the builder allowlist or builder scripts; that is an operator decision.
@@ -126,7 +133,7 @@ DEBUG_TOOLS = frozenset({
     "clear_aedt", "get_model_info", "get_guidelines_for", "start_analysis",
     "get_analysis_status", "build_wr90_waveguide", "abort_analysis", "preflight_design",
     "finalize_solve", "export_farfield_report", "set_infinite_sphere", "export_report_image",
-    "wait_for_solve", "verify_artifacts",
+    "export_saved_fields", "export_saved_results", "wait_for_solve", "verify_artifacts",
     "maxwell_assign_coil", "maxwell_assign_winding", "maxwell_add_winding_coils",
     "maxwell_assign_current", "maxwell_assign_rotate_motion", "maxwell_assign_translate_motion",
     "maxwell_assign_force", "maxwell_assign_torque", "maxwell_set_eddy_effects",
@@ -671,8 +678,14 @@ async def request_builder_approval(
     output_roots: list[str] | None = None,
     targets: list[dict[str, Any]] | None = None,
     entrypoint: str = "run",
+    submit_custom_builder: bool = False,
 ) -> dict[str, Any]:
     r"""Create an operator approval request for a builder candidate.
+
+    For exports use export_saved_results or export_saved_fields directly.
+    Export-only candidates may return use_export_tool without entering the queue.
+    For custom behavior outside these tools, submit_custom_builder=True submits the
+    original code for normal review. It grants no permissions.
 
     Call this when ``run_approved_builder`` says the script hash or parameter
     schema is not approved.  You do not need to write the request JSON yourself:
@@ -704,6 +717,18 @@ async def request_builder_approval(
         "candidate_path": candidate_path,
         "request_type": request_type,
     }
+    if request_type == "new_builder" and entrypoint == "run" and not submit_custom_builder:
+        from aedt_guard.export_routing import suggest_export_tool
+
+        route = suggest_export_tool(candidate_path)
+        if route:
+            _audit_worker_call("request_builder_approval", pid=None, port=None, arguments=audit_args,
+                               outcome="redirected", detail=route["next_tool"])
+            return {
+                **route, "status": "use_export_tool", "approval_required": False,
+                "submitted": False, "executed": False, "builder_approved": False,
+                "next_step": "Call the named export tool with data only. Do not execute this script.",
+            }
     try:
         record, path = build_request(
             builder_id,
@@ -1514,8 +1539,15 @@ async def export_results(
     pid: int | None = None,
     port: int | None = None,
     timeout: float | None = None,
+    project_name: str | None = None,
+    design_name: str | None = None,
+    sweep_name: str | None = None,
 ) -> dict[str, Any]:
-    """Export results, including Icepak residual history and mesh statistics."""
+    """Export touchstone, profile, convergence or mesh without Builder approval.
+
+    Select project_name and design_name for an open design. For Touchstone,
+    specify setup_name and sweep_name to select a particular saved sweep.
+    """
     _reject_guard_state_path(output_path, "export_results output")
     return await _worker_call(
         "export_results",
@@ -1525,6 +1557,9 @@ async def export_results(
             "output_path": output_path,
             "export_type": export_type,
             "setup_name": setup_name,
+            "sweep_name": sweep_name,
+            "project_name": project_name,
+            "design_name": design_name,
         },
         timeout=timeout if timeout is not None else 600.0,
     )
@@ -1541,8 +1576,9 @@ async def screenshot(
     pid: int | None = None,
     port: int | None = None,
     timeout: float | None = None,
+    plot_name: str | None = None,
 ) -> list[TextContent | ImageContent]:
-    """Capture an AEDT design view and return MCP text and image content."""
+    """Capture an AEDT model or a named HFSS field/mesh plot, without Builder approval."""
     _reject_guard_state_path(path, "screenshot output")
     result = await _worker_call(
         "screenshot",
@@ -1553,6 +1589,7 @@ async def screenshot(
             "project": project,
             "design": design,
             "plot_type": plot_type,
+            "plot_name": plot_name,
             "resolution": resolution,
             "open_viewer": open_viewer,
         },
@@ -1813,6 +1850,96 @@ async def finalize_solve(
 
 
 @mcp.tool()
+async def export_saved_results(
+    project_path: str,
+    design_name: str,
+    output_dir: str,
+    exports: ExportBatch,
+    expected_project_sha256: str | None = None,
+    pid: int | None = None,
+    port: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Batch-export an existing HFSS project without Builder approval, saving or solving.
+
+    Use an empty managed instance, a closed absolute .aedt path and a new local
+    directory under an existing parent. exports is a list of 1–32 data-only requests.
+    Examples: {"kind":"variables"}, {"kind":"step","objects":["Patch"]},
+    {"kind":"report_data","report_name":"Gain Plot1"},
+    {"kind":"solution_data","solution":"Setup1 : Sweep","expressions":["S(1,1)"]},
+    {"kind":"farfield","setup_name":"Setup1","sweep_name":"Sweep",
+    "cuts":["sphere_grid"],"frequencies_ghz":[14,16]}.
+    Other kinds include sat, config, model_image, preview, report_image, field_plot,
+    field_image, parametric, touchstone, profile, mesh and convergence.
+    Use export_saved_fields for E/H samples at arbitrary points. The tool opens
+    only a snapshot, retains it for inspection, and returns exports.json with hashes.
+    """
+    from aedt_guard.field_snapshot import check_export_paths
+
+    check_export_paths(project_path=project_path, output_dir=output_dir, points_file=None)
+    batch = parse_batch(exports)
+    return await _worker_call(
+        "export_saved_results", pid=pid, port=port,
+        arguments={
+            "project_path": project_path, "design_name": design_name, "output_dir": output_dir,
+            "exports": [item.model_dump(exclude_none=True) for item in batch],
+            "expected_project_sha256": expected_project_sha256,
+        },
+        timeout=timeout if timeout is not None else 1800.0,
+    )
+
+
+@mcp.tool()
+async def export_saved_fields(
+    project_path: str,
+    design_name: str,
+    solution: str,
+    frequencies_ghz: list[float],
+    output_dir: str,
+    points_mm: list[list[float]] | None = None,
+    points_file: str | None = None,
+    fields: list[Literal["E", "H"]] | None = None,
+    components: list[Literal["X", "Y", "Z"]] | None = None,
+    expected_project_sha256: str | None = None,
+    pid: int | None = None,
+    port: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Export saved complex HFSS near fields without Builder approval or a solve.
+
+    Target an empty managed AEDT instance. Supply an absolute closed .aedt path
+    with adjacent .aedtresults, an existing "Setup : Sweep", saved GHz frequencies,
+    and a new output directory. Provide either global [x,y,z] points_mm or an
+    absolute .pts file with Unit=mm and one XYZ row per point. Default: both E
+    and H, all XYZ components, Real and Imag at 0 deg. The tool opens only a
+    snapshot, closes it without saving and returns a field-export.json manifest
+    for the scalar .fld files. Missing fields are never solved automatically.
+    Check saved frequencies separately if frequency_inventory_checked is false.
+    """
+    from aedt_guard.field_snapshot import check_export_paths
+
+    check_export_paths(project_path=project_path, output_dir=output_dir, points_file=points_file)
+    return await _worker_call(
+        "export_saved_fields",
+        pid=pid,
+        port=port,
+        arguments={
+            "project_path": project_path,
+            "design_name": design_name,
+            "solution": solution,
+            "frequencies_ghz": frequencies_ghz,
+            "output_dir": output_dir,
+            "points_mm": points_mm,
+            "points_file": points_file,
+            "fields": fields,
+            "components": components,
+            "expected_project_sha256": expected_project_sha256,
+        },
+        timeout=timeout if timeout is not None else 1800.0,
+    )
+
+
+@mcp.tool()
 async def export_farfield_report(
     project_name: str,
     design_name: str,
@@ -1822,15 +1949,28 @@ async def export_farfield_report(
     pid: int | None = None,
     port: int | None = None,
     timeout: float | None = None,
+    sweep_name: str | None = None,
+    frequencies_ghz: list[float] | None = None,
+    include_directivity: bool = False,
+    realized_gain_run_id: str | None = None,
+    realized_gain_sphere: str | None = None,
 ) -> dict[str, Any]:
-    """Export far-field cuts bound to a setup that has radiated-field data.
+    """Read saved far-field data from an open design without creating reports.
 
-    Supported cuts: theta_phi0, theta_phi90, phi_theta90. Each exported CSV is
-    checked to be non-empty; an empty report fails with E_REPORT_EMPTY (a
-    report bound to a setup without far-field data, e.g. a plain S11 adaptive
-    setup, produces empty files). Non-empty rows do not by themselves prove
-    the far field belongs to the latest solve.
+    Supported cuts: theta_phi0, theta_phi90, phi_theta90, sphere_grid. Set
+    frequencies_ghz and sweep_name for multiple saved frequencies. Optional
+    realized_gain_sphere selects an existing sphere even for ordinary cuts.
+    realized_gain_run_id adds a numeric realized gain grid. Use a fresh output
+    directory. Missing saved data fails without a solve. Non-empty rows do
+    not by themselves prove the far field belongs to the latest solve.
     """
+    _reject_guard_state_path(output_dir, "far-field output")
+    spec = FarFieldExport(
+        kind="farfield", setup_name=setup_name, sweep_name=sweep_name or "LastAdaptive",
+        cuts=cuts or ["theta_phi0", "phi_theta90"], frequencies_ghz=frequencies_ghz,
+        include_directivity=include_directivity, realized_gain_run_id=realized_gain_run_id,
+        realized_gain_sphere=realized_gain_sphere,
+    )
     return await _worker_call(
         "export_farfield_report",
         pid=pid,
@@ -1838,9 +1978,9 @@ async def export_farfield_report(
         arguments={
             "project_name": project_name,
             "design_name": design_name,
-            "setup_name": setup_name,
             "output_dir": output_dir,
-            "cuts": cuts,
+            "read_solution_data": True,
+            **spec.model_dump(exclude={"kind"}, exclude_none=True),
         },
         timeout=timeout if timeout is not None else 600.0,
     )

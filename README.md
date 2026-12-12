@@ -127,6 +127,92 @@ schema completeness, declared-parameter shape, static risk) and can be waited on
 `wait_for_builder_approval` instead of polling. Optional per-builder daily budgets prevent
 approval churn. See [docs/APPROVAL_POLICY.md](docs/APPROVAL_POLICY.md).
 
+### Batch export without Builder approval
+
+Use `export_saved_results` for one or more files from the same closed HFSS
+project. No custom Python, new Builder, automatic approval or debug mode is
+required. A batch uses one empty managed desktop and one isolated copy.
+
+```python
+export_saved_results(
+    port=managed_port,
+    project_path=r"C:\sim\archive\Antenna.aedt",
+    design_name="Antenna",
+    output_dir=r"C:\sim\exports\batch-001",
+    exports=[
+        {"kind": "variables"},
+        {"kind": "step", "objects": ["Patch", "Ground"]},
+        {"kind": "touchstone", "setup_name": "Setup1", "sweep_name": "Sweep1"},
+        {"kind": "solution_data", "solution": "Setup1 : Sweep1", "expressions": ["S(1,1)"]},
+        {"kind": "farfield", "setup_name": "Setup1", "sweep_name": "Sweep1",
+         "frequencies_ghz": [14, 16], "cuts": ["sphere_grid", "theta_phi0"]},
+    ],
+)
+```
+
+| Export kind | Inputs |
+|---|---|
+| `step`, `sat` | Optional list of existing CAD object names in `objects` |
+| `variables`, `config`, `preview`, `model_image` | None. Preview requires a stored thumbnail. |
+| `field_plot`, `field_image` | Exact saved `plot_name` |
+| `report_data`, `report_image` | Exact saved `report_name` |
+| `solution_data` | `solution` and `expressions`. Optional report category, context, domain, primary sweep and variations. CSV includes both real and imaginary values. |
+| `touchstone` | `setup_name` and `sweep_name` |
+| `profile`, `convergence`, `mesh` | `setup_name` |
+| `parametric` | `sweep_name` for an Optimetrics sweep |
+| `farfield` | `setup_name`, optional `sweep_name`, `frequencies_ghz`, `cuts`, `include_directivity`. Select a sphere with `realized_gain_sphere`. Supply `realized_gain_run_id` and frequencies for a realized gain grid. |
+
+Use a new absolute output directory under an existing directory. Up to 32 exports
+share a snapshot. CAD, variables, configuration, preview and model image alone
+do not require solved results. Other batches require adjacent saved
+`.aedtresults`. Plan for the disk space of the retained copy. Only a completed
+`exports.json` certifies that every requested artifact was exported, the snapshot
+was closed and the source rechecked. Failed batches may leave diagnostic files.
+The receipt does not establish convergence or that the results are current.
+
+For an open design use `export_results`, `export_config`, `screenshot` or
+`export_farfield_report`. Select the project and design explicitly. For complex
+E/H point samples use `export_saved_fields`. If a proposed new Builder receives
+`status="use_export_tool"`, call the suggested tool directly with data. No
+candidate code has been approved or run.
+
+### Saved complex HFSS fields
+
+`export_saved_fields` needs no Builder registration, automatic approval or debug mode.
+Use a new empty managed AEDT instance and a closed local project with its adjacent
+`.aedtresults` directory. The tool creates one new directory under an existing parent.
+It opens an isolated copy, samples the saved solution and closes the copy without
+saving. It never submits an analysis. A live or ambiguous project lock stops the
+export. A stale local lock with a confirmed absent owner is left untouched.
+
+```python
+export_saved_fields(
+    port=managed_port,
+    project_path=r"C:\sim\archive\Antenna.aedt",
+    design_name="Antenna",
+    solution="Setup1 : Sweep1",
+    frequencies_ghz=[14, 16, 18],
+    points_mm=[[1, 0, 0], [1, 0, 0.5]],
+    output_dir=r"C:\sim\exports\near-001",
+)
+```
+
+For a larger grid replace `points_mm` with `points_file`, the absolute path of a
+`.pts` file with `Unit=mm` on line 1 and one whitespace-separated XYZ triple per line.
+Coordinates are global and the HFSS model must use mm. Optional `fields=["E"]` or
+`components=["Z"]` select channels. By default the tool exports all 12 real and
+imaginary E/H channels at each frequency at 0 degrees. A request can contain up
+to 100,000 points, 64 frequencies and 12 million scalar values in total.
+
+Allow disk space for the retained `snapshot/` and field files. Only a completed
+`field-export.json` identifies a successful export. It records source fingerprints,
+sample counts and SHA-256 digests of the `.pts` and `.fld` files. Supply
+`expected_project_sha256` to pin the input project. When an unambiguous saved-field
+frequency list exists, missing frequencies are rejected. For example, LastAdaptive
+or repeated sweep names can leave `frequency_inventory_checked=false`. In that
+case check the saved frequencies separately before attributing results. Retry
+failed exports in a new directory. Existing files are never overwritten.
+
 ### Custom native report specs (read-only)
 
 For report types beyond the fixed 3D/E/H templates, pass `report_specs` to
@@ -238,7 +324,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.1)
+## Enforcement boundary (v1.8.2)
 
 Guard-launched AEDT sessions are recorded and only those sessions can be attached through
 the guard. `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every

@@ -37,7 +37,7 @@ def test_debug_catalog_and_target_isolation(debug_endpoint, tmp_path, monkeypatc
 
     async def exercise():
         names = {tool.name for tool in await debug_endpoint.list_tools()}
-        assert {"guard_status", "open_project", "start_analysis", "maxwell_create_setup"} <= names
+        assert {"guard_status", "open_project", "start_analysis", "maxwell_create_setup", "export_saved_fields"} <= names
         assert not names & {"run_python_code", "run_approved_builder", "request_builder_approval", "clear_stale_lock", "submit_guarded_run"}
         status = await mcp_server.guard_status()
         assert [session["pid"] for session in status["sessions"]] == [17]
@@ -50,6 +50,8 @@ def test_debug_catalog_and_target_isolation(debug_endpoint, tmp_path, monkeypatc
                 await debug_endpoint.call_tool("abort_analysis", foreign_target)
         with pytest.raises(ValueError, match="inside"):
             await debug_endpoint.call_tool("open_project", {"pid": 17, "project_path": str(tmp_path / "outside.aedt")})
+        with pytest.raises(ValueError, match="inside"):
+            await debug_endpoint.call_tool("export_saved_fields", {"pid": 17, "points_file": "../outside.pts"})
         await debug_endpoint.call_tool("open_project", {"pid": 17, "project_path": "copied.aedt"})
 
     asyncio.run(exercise())

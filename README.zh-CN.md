@@ -2,6 +2,22 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
+## 1.8.2 导出与审批
+
+读取已有结果时，直接调用下列工具即可，无需登记 Builder、开启低风险自动审批或启用调试模式。
+
+| 需求 | 工具 |
+|---|---|
+| 在任意坐标提取 HFSS 复数 E/H 场 | `export_saved_fields`，传入毫米坐标或 `.pts` 文件 |
+| 批量导出 CAD、配置、截图、场图、报告、复数曲线、S 参数、远场及求解记录 | `export_saved_results`，一次可请求 1 至 32 项 |
+| 从已打开的设计导出 | `export_results`、`export_config`、`screenshot`、`export_farfield_report`、`export_report_image` |
+
+前两个工具使用空闲且未打开工程的受管实例。提供已关闭工程的绝对路径和全新的输出目录。工具只打开副本，不保存工程、不补算缺失的频率。请预留副本空间，以生成的完整清单为准。参见[批量导出示例](README.md#batch-export-without-builder-approval)。
+
+新 Builder 申请若返回 `use_export_tool`，按 `next_tool` 改用指定接口。原脚本没有被批准或执行。需要额外操作的自定义脚本仍走原审批流程。
+
+本版还支持 AEDT 2023 R1 的阻塞式 HFSS 求解与可选串行扫频。独立的[调试模式](docs/CLIENTS.md)按用户开启，关闭时不会中断已提交的求解。
+
 ## 架构
 
 ```text

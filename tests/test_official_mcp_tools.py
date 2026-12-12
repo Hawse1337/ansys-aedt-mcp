@@ -81,6 +81,8 @@ class OfficialMcpToolTests(unittest.IsolatedAsyncioTestCase):
             "export_config",
             "export_report_image",
             "export_results",
+            "export_saved_fields",
+            "export_saved_results",
             "get_guidelines_for",
             "get_model_info",
             "get_pyaedt_logs",
@@ -101,7 +103,7 @@ class OfficialMcpToolTests(unittest.IsolatedAsyncioTestCase):
         registered = {tool.name for tool in await mcp_server.mcp.list_tools()}
 
         self.assertTrue(expected.issubset(registered))
-        self.assertEqual(len(registered), 69)  # + approval, report image, sphere setup, abort
+        self.assertEqual(len(registered), 71)
 
     async def test_targeted_status_and_connect_use_explicit_target(self):
         status = await mcp_server.check_aedt_status(pid=101)

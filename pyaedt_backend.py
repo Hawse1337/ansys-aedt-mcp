@@ -38,6 +38,8 @@ _HFSS_COMMANDS = {
     "preflight_design",
     "finalize_solve",
     "export_farfield_report",
+    "export_saved_fields",
+    "export_saved_results",
     "export_report_image",
     "set_infinite_sphere",
 }
@@ -559,9 +561,11 @@ class PyAedtBackend:
                 raise BackendCommandError(str(exc)) from exc
         if command in OFFICIAL_BACKEND_COMMANDS:
             desktop = self._desktop_for(target)
-            arguments = self._normalize_arguments(
-                desktop, arguments, prefer_name=command != "create_design"
-            )
+            # Preserve the requested path for export identity verification.
+            if command != "export_results":
+                arguments = self._normalize_arguments(
+                    desktop, arguments, prefer_name=command != "create_design"
+                )
             try:
                 result = self._official.execute(
                     command,
@@ -768,6 +772,8 @@ class PyAedtBackend:
         command: str,
         arguments: Mapping[str, Any],
     ) -> dict[str, Any]:
+        if command in ("export_saved_fields", "export_saved_results"):
+            return self._export_snapshot(target, arguments, fields_only=command == "export_saved_fields")
         if command == "build_wr90_waveguide":
             project_name = _optional_text(
                 arguments, "project_name", "Classic_WR90_Waveguide"
@@ -792,6 +798,18 @@ class PyAedtBackend:
         raw_project_name = project_name
         self._desktop_for(target)
         project_name = self._resolve_project_argument(self._desktop, project_name)
+        if self._real_aedt and (command == "export_report_image" or
+                                (command == "export_farfield_report" and arguments.get("read_solution_data"))):
+            # Hfss(project=..., design=...) can silently insert a missing design.
+            # Only construct the client after verifying a pre-existing, open design.
+            name = Path(project_name).stem if str(project_name).lower().endswith(".aedt") else project_name
+            if (name not in self._desktop.project_list or design_name not in self._desktop.design_list(name)
+                    or self._desktop.design_type(name, design_name) != "HFSS"):
+                raise BackendCommandError("Select an open HFSS design or use export_saved_results for an archive")
+            actual_path = (Path(self._desktop.project_path(name)) / (name + ".aedt")).resolve(strict=True)
+            if Path(project_name).is_absolute() and Path(project_name).resolve(strict=True) != actual_path:
+                raise BackendCommandError("Open project does not match the selected export path")
+            project_name = str(actual_path)
         kwargs = self._connection_kwargs(self._bound_target or target)
         kwargs.update({"project": project_name, "design": design_name})
 
@@ -873,6 +891,19 @@ class PyAedtBackend:
         if command == "finalize_solve":
             return self._finalize_solve(app, target, arguments)
         if command == "export_farfield_report":
+            if arguments.get("read_solution_data") is True:
+                from aedt_guard.solution_cuts import export_solution_cuts
+
+                out = Path(_required_text(arguments, "output_dir")).expanduser().resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                options = {k: arguments[k] for k in (
+                    "setup_name", "sweep_name", "cuts", "frequencies_ghz", "include_directivity",
+                    "realized_gain_run_id", "realized_gain_sphere",
+                ) if k in arguments}
+                values = export_solution_cuts(app, output_dir=out, **options)
+                return {"target": _target_dict(target), "output_dir": str(out), "non_empty": True,
+                        "setup_name": options["setup_name"], "frequencies_ghz": options.get("frequencies_ghz"),
+                        **values}
             return self._export_farfield_report(app, target, arguments)
         if command == "export_report_image":
             return self._export_report_image(app, target, arguments)
@@ -1066,6 +1097,10 @@ class PyAedtBackend:
             frequencies = [float(raw_frequencies)]
         else:
             frequencies = [float(f) for f in raw_frequencies]
+        if not frequencies or any(f is not None and not 0 < f < float("inf") for f in frequencies):
+            raise BackendCommandError("Supply finite positive frequencies in GHz")
+        if len(set(frequencies)) != len(frequencies):
+            raise BackendCommandError("Duplicate far-field frequency")
         results: dict[str, Any] = {}
         unavailable: list[float] = []
         for frequency in frequencies:
@@ -1073,7 +1108,7 @@ class PyAedtBackend:
             for cut in cuts:
                 variations, sweep = presets[str(cut)]
                 if frequency is None:
-                    setup_sweep = "%s : LastAdaptive" % setup_name
+                    setup_sweep = "%s : %s" % (setup_name, sweep_name or "LastAdaptive")
                     variant = variations
                     suffix = ""
                 else:
@@ -1082,8 +1117,9 @@ class PyAedtBackend:
                         if sweep_name
                         else "%s : LastAdaptive" % setup_name
                     )
-                    variant = {**variations, "Freq": ["%gGHz" % frequency]}
-                    suffix = "@%gGHz" % frequency
+                    label = str(frequency).removesuffix(".0") + "GHz"
+                    variant = {**variations, "Freq": [label]}
+                    suffix = "@" + label
                 rep = False
                 for _attempt in range(3):
                     # gain only by default: the directivity expression made real solves stall
@@ -1112,8 +1148,10 @@ class PyAedtBackend:
                         "solution)" % (setup_name, setup_sweep, frequency)
                     )
                 report_name = _resolve_report_name(rep)
-                exported = Path(post.export_report_to_csv(out_dir, report_name))
-                _drop_report(post, report_name)
+                try:
+                    exported = Path(post.export_report_to_csv(out_dir, report_name))
+                finally:
+                    _drop_report(post, report_name)
                 rows = 0
                 if exported.is_file():
                     try:
@@ -1157,8 +1195,10 @@ class PyAedtBackend:
                         entry["directivity_error"] = direct_error
                     if direct:
                         direct_name = _resolve_report_name(direct)
-                        direct_path = Path(post.export_report_to_csv(out_dir, direct_name))
-                        _drop_report(post, direct_name)
+                        try:
+                            direct_path = Path(post.export_report_to_csv(out_dir, direct_name))
+                        finally:
+                            _drop_report(post, direct_name)
                         entry["directivity_path"] = str(direct_path)
                         entry["directivity_rows"] = sum(
                             1 for _ in direct_path.open(encoding="utf-8")) \
@@ -1370,6 +1410,8 @@ class PyAedtBackend:
         frequency = _optional_text(arguments, "frequency") or "10GHz"
         if frequency and frequency[0].isdigit() and "ghz" not in frequency.lower():
             frequency = frequency + "GHz"
+        if any(c in frequency for c in '\\/:*?"<>|') or not frequency.isprintable():
+            raise BackendCommandError("Invalid report frequency label")
         raw_plots = arguments.get("plots") or ["3d", "e", "h"]
         if isinstance(raw_plots, str):
             raw_plots = [part.strip() for part in raw_plots.split(",") if part.strip()]
@@ -1540,7 +1582,7 @@ class PyAedtBackend:
                 "report_specs": list(raw_specs),
                 "files": files_custom,
                 "errors": errors_custom,
-                "read_only": True,
+                "read_only": not keep_report,
             }
         # Preferred path: export an already-saved native report, preserving the
         # operator's 5-degree sampling, dual traces, legend and axes exactly.
@@ -1606,11 +1648,13 @@ class PyAedtBackend:
                     raise RuntimeError("create_report returned False")
                 report_name = _resolve_report_name(rep)
                 target_path = out_dir / (name + ".jpg")
-                exported = post.export_report_to_jpg(
-                    str(out_dir) + "\\", report_name,
-                    width=width, height=height, image_format="jpg",
-                )
-                _drop_report(post, report_name)
+                try:
+                    exported = post.export_report_to_jpg(
+                        str(out_dir) + "\\", report_name,
+                        width=width, height=height, image_format="jpg",
+                    )
+                finally:
+                    _drop_report(post, report_name)
                 files[name] = {
                     "path": str(target_path),
                     "exists": target_path.is_file(),
@@ -1660,6 +1704,130 @@ class PyAedtBackend:
             "errors": errors,
             "read_only": True,
         }
+
+    def _export_snapshot(
+        self, target: AedtTarget, arguments: Mapping[str, Any], *, fields_only: bool,
+    ) -> dict[str, Any]:
+        """Read only a private copy. Never attach a field export to a user's open design."""
+        from aedt_guard.field_snapshot import (
+            check_export_paths, create_output_directory, snapshot_project, verify_snapshot_source,
+        )
+        from aedt_guard.saved_fields import export_saved_fields, validate_export_request
+        from aedt_guard.saved_results import export_batch, needs_results, parse_batch
+
+        source = _required_text(arguments, "project_path")
+        design = _required_text(arguments, "design_name")
+        output = _required_text(arguments, "output_dir")
+        check_export_paths(project_path=source, output_dir=output, points_file=arguments.get("points_file"))
+        if fields_only:
+            request = validate_export_request(
+                solution=_required_text(arguments, "solution"),
+                frequencies_ghz=arguments.get("frequencies_ghz"),
+                points_mm=arguments.get("points_mm"), points_file=arguments.get("points_file"),
+                fields=arguments.get("fields"), components=arguments.get("components"),
+            )
+        else:
+            batch = parse_batch(arguments.get("exports"))
+        if self._real_aedt:
+            from aedt_guard import managed
+            managed.enforce_target(target)
+        desktop = self._desktop_for(target)
+        pid = desktop.aedt_process_id
+        if self._real_aedt:
+            owner = _existing_target_owner({"aedt_process_id": pid, "new_desktop": False})
+
+        def verify_session():
+            if self._real_aedt:
+                try:
+                    same = _existing_target_owner({"aedt_process_id": pid, "new_desktop": False}) == owner
+                except BackendCommandError:
+                    same = False
+                if not same:
+                    # Do not let PyAEDT's lazy desktop accessor reconnect or launch a
+                    # replacement on this port when a session has disappeared.
+                    self._desktop = self._bound_target = None
+                    self._apps.clear()
+                    self._project_paths.clear()
+                    self._official.clear_local_state()
+                    raise BackendCommandError("The original AEDT process exited during export")
+            if desktop.aedt_process_id != pid:
+                raise BackendCommandError("The AEDT process changed during export")
+
+        version = desktop.aedt_version_id
+
+        def require_empty_session() -> None:
+            verify_session()
+            if list(_read_value(desktop, "project_list")):
+                raise BackendCommandError("Use an empty managed AEDT instance for snapshot export")
+            # 2023 R1 has no desktop-wide activity query. Demand zero projects
+            # before opening the copy and use native non-forced close below.
+            if version != "2023.1":
+                require_idle_desktop(desktop)
+
+        require_empty_session()
+        out = create_output_directory(output)
+        clone, provenance = snapshot_project(
+            source, out, arguments.get("expected_project_sha256"),
+            include_results=fields_only or needs_results(batch),
+        )
+        provenance.update(aedt=version, design=design, aedt_pid=pid)
+        if self._real_aedt:
+            provenance["pyaedt"] = _AUDITED_PYAEDT_VERSION
+        require_empty_session()  # A large results tree can take minutes to copy.
+
+        def confirm_snapshot(project: Any) -> None:
+            if (not project or project.GetName() != clone.stem
+                    or (Path(project.GetPath()) / clone.name).resolve(strict=True) != clone):
+                raise BackendCommandError("AEDT did not bind to the requested project snapshot")
+
+        native = desktop.odesktop
+        # AEDT may open the project successfully and return None.
+        native.OpenProject(str(clone))
+        confirm_snapshot(native.GetActiveProject())
+        close_attempted = False
+
+        def close_snapshot() -> None:
+            nonlocal close_attempted
+            close_attempted = True
+            verify_session()
+            confirm_snapshot(native.GetActiveProject())
+            if version == "2023.1":
+                native.CloseProjectNoForce(clone.stem)
+            else:
+                require_idle_desktop(desktop)
+                native.CloseProject(clone.stem)
+            verify_session()
+            if clone.stem in native.GetProjectList():
+                raise BackendCommandError("Could not confirm snapshot closure")
+
+        def finish_export() -> None:
+            close_snapshot()
+            verify_snapshot_source(provenance)
+
+        try:
+            if design not in desktop.design_list(clone.stem) or desktop.design_type(clone.stem, design) != "HFSS":
+                raise BackendCommandError("Select an existing HFSS design in the saved project")
+            app = self._hfss_factory(
+                project=str(clone), design=design,
+                **self._connection_kwargs(self._bound_target or target),
+            )
+            _assert_app_on_verified_desktop(app, desktop)
+            confirm_snapshot(app.oproject)
+            if app.design_name != design:
+                raise BackendCommandError("HFSS selected a different design in the snapshot")
+            if fields_only:
+                result = export_saved_fields(
+                    app, output_dir=out, provenance=provenance, before_manifest=finish_export, **request,
+                )
+            else:
+                result = export_batch(
+                    app, output_dir=out, provenance=provenance, before_manifest=finish_export,
+                    batch=batch,
+                )
+            return {**result, "target": _target_dict(target), "snapshot_closed": True}
+        finally:
+            if not close_attempted:
+                close_snapshot()
 
     def _close_projects(
         self,
