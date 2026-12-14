@@ -1,4 +1,5 @@
 """Tk presentation for the operator's request inbox and decision history."""
+
 from __future__ import annotations
 
 import datetime
@@ -9,23 +10,11 @@ from tkinter import ttk
 
 from approval_inbox import status_label
 
-BG = "#f0f4f4"
-CARD = "#ffffff"
-NAVY = "#122e36"
-TEAL = "#086b62"
-TEXT = "#173239"
-MUTED = "#506970"
-LINE = "#cedcda"
-SOFT = "#e8f1ef"
-FONT = "Microsoft YaHei UI"
-STATUS_COLORS = {
-    "未审批": ("#805316", "#fff2d7"),
-    "手动通过": ("#185b4e", "#dbf1e7"),
-    "自动通过": ("#175d84", "#e0f0fb"),
-    "驳回": ("#913d43", "#f9e5e4"),
-}
+from approver_theme import BG, CARD, FONT, LINE, MUTED, ACCENT, SOFT, STATUS_COLORS, SYMBOL, TEXT
+
 TYPES = {
-    "builder_change": "脚本更新", "new_builder": "新增 Builder",
+    "builder_change": "脚本更新",
+    "new_builder": "新增 Builder",
     "schema_only": "参数变更",
 }
 ENDED = {"superseded": "已被后续申请取代", "expired": "已过期", "cancelled": "已取消"}
@@ -82,182 +71,380 @@ def describe_auto_reason(reason: str) -> str:
     return reason
 
 
-def apply_modern_style(root: tk.Tk) -> None:
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure(".", font=(FONT, 10), foreground=TEXT, background=CARD)
-    style.configure("Muted.TLabel", foreground=MUTED)
-    style.configure("Bg.TFrame", background=BG)
-    style.configure("TLabelframe", bordercolor=LINE, relief="solid", borderwidth=1)
-    style.configure("TLabelframe.Label", foreground=TEAL, font=(FONT, 10, "bold"))
-    style.configure("TButton", padding=(12, 6), borderwidth=0, relief="flat",
-                    background=SOFT, foreground=TEXT)
-    style.map("TButton", background=[("disabled", "#f0f3f2"), ("pressed", "#c0d7d3"), ("active", "#d8e7e4")],
-              foreground=[("disabled", "#718481")])
-    for name, bg, fg, hover in (
-        ("Accent", TEAL, "white", "#04564f"), ("Danger", "#f7eae7", "#8f3537", "#f0d8d5"),
-        ("Secondary", SOFT, TEXT, "#d8e7e4"),
-    ):
-        style.configure(name + ".TButton", background=bg, foreground=fg)
-        style.map(name + ".TButton",
-                  background=[("disabled", "#eef2f1"), ("active", hover)],
-                  foreground=[("disabled", "#7a8986"), ("!disabled", fg)])
-    style.configure("TEntry", padding=5, bordercolor=LINE, fieldbackground=CARD)
-    style.configure("TCombobox", padding=4, bordercolor=LINE)
-    style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=0)
-    style.layout("TNotebook", [("Notebook.client", {"sticky": "nswe"})])
-    tab_images = []
-    for color in (BG, TEAL):
-        image = tk.PhotoImage(master=root, width=6, height=6)
-        image.put(color, to=(0, 0, 6, 6))
-        tab_images.append(image)
-    root._approver_tab_images = tab_images
-    style.element_create("Approver.tab", "image", tab_images[0], ("selected", tab_images[1]),
-                         border=2, sticky="nswe")
-    style.layout("TNotebook.Tab", [("Approver.tab", {"sticky": "nswe", "children": [
-        ("Notebook.padding", {"sticky": "nswe", "children": [
-            ("Notebook.focus", {"sticky": "nswe", "children": [("Notebook.label", {"sticky": ""})]})
-        ]})
-    ]})])
-    style.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(16, 8),
-                    font=(FONT, 10, "bold"), borderwidth=0)
-    style.map("TNotebook.Tab", background=[("selected", TEAL), ("active", SOFT)],
-              foreground=[("selected", "white")],
-              bordercolor=[("selected", TEAL), ("!selected", BG)],
-              lightcolor=[("selected", TEAL), ("!selected", BG)],
-              darkcolor=[("selected", TEAL), ("!selected", BG)])
-    style.configure("Treeview", rowheight=tkfont.Font(root=root, family=FONT, size=10).metrics("linespace") + 12,
-                    background=CARD, fieldbackground=CARD, foreground=TEXT, borderwidth=0)
-    style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-    style.map("Treeview", background=[("selected", "#cbe8e3")], foreground=[("selected", "#103f3e")])
-    style.configure("Treeview.Heading", background="#e6eeec", foreground="#365751",
-                    padding=(6, 7), relief="flat", font=(FONT, 9, "bold"))
-    style.map("Treeview.Heading", background=[("active", "#d6e6e2")])
-    style.configure("TScrollbar", background="#b9ceca", troughcolor="#f0f5f3", bordercolor="#e5eeeb",
-                    lightcolor="#b9ceca", darkcolor="#b9ceca", arrowcolor="#56756d", borderwidth=0, arrowsize=12)
-    # Supply an actual check mark on all themes, including Windows classic.
-    size = max(17, round(root.winfo_fpixels("13p")))
-    marks = []
-    for selected in (False, True):
-        img = tk.PhotoImage(master=root, width=size + 5, height=size)
-        edge = TEAL if selected else "#748b87"
-        img.put(edge, to=(1, 1, size - 1, size - 1))
-        img.put(TEAL if selected else CARD, to=(2, 2, size - 2, size - 2))
-        if selected:
-            for x in range(round(.21 * size), round(.8 * size)):
-                ratio = x / size
-                y = (.47 + (ratio - .21)) if ratio < .42 else (.68 - (ratio - .42) * 1.13)
-                top = round(y * size)
-                img.put("white", to=(x, top - 1, x + 1, top + max(1, round(size / 12))))
-        marks.append(img)
-    root._approver_check_marks = marks
-    style.element_create("Approver.indicator", "image", marks[0], ("selected", marks[1]), sticky="w")
-    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
-        ("Approver.indicator", {"side": "left"}),
-        ("Checkbutton.focus", {"side": "left", "children": [("Checkbutton.label", {"sticky": "nswe"})]}),
-    ]})])
-    style.map("TCheckbutton", background=[("active", CARD)])
-    style.configure("Header.TCheckbutton", background=NAVY, foreground="white", padding=5)
-    style.map("Header.TCheckbutton", background=[("active", "#21434a")])
-
-
 def display_time(value: str) -> str:
     try:
-        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    except (ValueError, TypeError, OverflowError):
+        return (
+            datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M:%S")
+        )
+    except (ValueError, TypeError, OverflowError, AttributeError):
         return value or "—"
 
 
+def matches(row, query, choice, history):
+    label = status_label(row)
+    kind = TYPES.get(row.get("request_type"), row.get("request_type") or "—")
+    if history:
+        if choice == "其他通过":
+            if label in STATUS_COLORS or row.get("status") != "approved":
+                return False
+        elif choice != "全部状态" and choice != label:
+            return False
+    elif choice != "全部类型" and choice != kind:
+        return False
+    if not query.strip():
+        return True
+    content = [label, kind, ENDED.get(row.get("status"), "")]
+    content += [
+        str(row.get(k) or "")
+        for k in (
+            "builder_id",
+            "candidate",
+            "reason",
+            "request_id",
+            "session_id",
+            "session_title",
+            "platform",
+            "decided_by",
+            "requested_at",
+            "decided_at",
+            "decision_note",
+            "note",
+        )
+    ]
+    text = " ".join(content).casefold()
+    return all(token in text for token in query.casefold().split())
+
+
 class RequestPane(ttk.Frame):
-    """Split queue and detail reader. Tk handles both sash and column dragging."""
+    """Filter the local view only. Actions always resolve to the visible request ID."""
+
     def __init__(self, parent, *, history, refresh, review, reject, remove, auto_check):
-        super().__init__(parent, padding=(14, 10, 14, 12))
+        super().__init__(parent, style="Bg.TFrame")
         self.history = history
         self.rows = {}
+        self._source = {}
+        self._sort = None
+        self._descending = False
+        self._expanded = False
+        self._copy_timer = None
         self.review, self.reject, self.remove = review, reject, remove
         self.auto_check = auto_check
-        toolbar = ttk.Frame(self)
-        toolbar.pack(fill="x", pady=(0, 9))
-        self.count = ttk.Label(toolbar, font=(FONT, 13, "bold"))
-        self.count.pack(side="left")
-        ttk.Button(toolbar, text="刷新", command=refresh).pack(side="right")
-        self.split = tk.PanedWindow(self, orient="vertical", bg=LINE,
-                                    sashwidth=8, sashrelief="flat", sashcursor="sb_v_double_arrow",
-                                    borderwidth=0, showhandle=False, opaqueresize=True)
+        self.split = tk.PanedWindow(
+            self,
+            orient="vertical",
+            bg=BG,
+            sashwidth=13,
+            sashrelief="flat",
+            sashcursor="sb_v_double_arrow",
+            borderwidth=0,
+            showhandle=False,
+            opaqueresize=True,
+        )
         self.split.pack(fill="both", expand=True)
-        table = ttk.Frame(self.split)
-        self.split.add(table, minsize=80, stretch="always")
+        table = self.table = ttk.Frame(self.split, style="Card.TFrame", padding=(14, 12, 14, 11))
+        self.split.add(table, minsize=135, stretch="always")
         table.columnconfigure(0, weight=1)
-        table.rowconfigure(0, weight=1)
-        column_specs = [
-            ("builder", "Builder", 170), ("reason", "申请原因", 365),
-            ("time", "申请时间", 170), ("type", "申请类型", 120),
-            ("candidate", "候选文件", 300), ("source", "来源", 180),
+        table.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(table)
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(1, 12))
+        toolbar.columnconfigure(0, weight=1)
+        box = ttk.Frame(toolbar, style="Search.TFrame", padding=(10, 6, 6, 6))
+        box.grid(row=0, column=0, sticky="nsew")
+        box.columnconfigure(1, weight=1)
+        box.rowconfigure(0, weight=1)
+        glass = tk.Label(box, text="\ue721", font=(SYMBOL, 11), fg=MUTED, bd=0)
+        glass.grid(row=0, column=0, padx=(0, 8))
+        self.query = tk.StringVar()
+        self.search = tk.Entry(
+            box,
+            textvariable=self.query,
+            width=8,
+            font=(FONT, 10),
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            fg=TEXT,
+            insertbackground=TEXT,
+        )
+        self.search.grid(row=0, column=1, sticky="nsew")
+        self.hint = tk.Label(
+            self.search, text="搜索 Builder、申请原因或来源", font=(FONT, 10), fg=MUTED, anchor="w", bd=0
+        )
+        self.clear = tk.Label(box, text="Ctrl + F", font=("Segoe UI", 9), fg=MUTED, bd=0, cursor="hand2")
+        self.clear.grid(row=0, column=2, padx=(5, 4))
+        for widget in (self.hint, box, glass):
+            widget.bind("<Button-1>", lambda e: self.focus_search())
+
+        def paint_search(_event=None):
+            focused = self.focus_get() == self.search
+            box.configure(style="SearchOn.TFrame" if focused else "Search.TFrame")
+            for widget in (glass, self.search, self.hint, self.clear):
+                widget.configure(bg=CARD if focused else "#f6faf9")
+            self.clear.configure(text="清空" if self.query.get() else "Ctrl + F")
+            if self.query.get() or focused:
+                self.hint.place_forget()
+            else:
+                self.hint.place(x=0, rely=0.5, relwidth=1, anchor="w")
+
+        self.search.bind("<FocusIn>", paint_search)
+        self.search.bind("<FocusOut>", paint_search)
+        self.search.bind("<Return>", self._focus_table)
+        self.search.bind("<Down>", self._focus_table)
+        self.search.bind("<Escape>", lambda e: self.reset_filters())
+        self.clear.bind("<Button-1>", lambda e: (self.query.set(""), self.focus_search()))
+        self.query.trace_add("write", lambda *_: (paint_search(), self._filter()))
+        paint_search()
+        choices = ["全部状态", *STATUS_COLORS, "其他通过"] if history else ["全部类型", *TYPES.values()]
+        self.choice = tk.StringVar(value=choices[0])
+        self.filter = ttk.Combobox(
+            toolbar, values=choices, textvariable=self.choice, width=11, state="readonly", cursor="hand2"
+        )
+        self.filter.grid(row=0, column=1, sticky="ns", padx=(10, 0))
+        self.filter.bind("<MouseWheel>", lambda e: "break")
+        self.choice.trace_add("write", lambda *_: self._filter())
+        self.count = ttk.Label(toolbar, style="Muted.TLabel", font=(FONT, 9))
+        self.count.grid(row=0, column=2, padx=12)
+        ttk.Button(toolbar, text="刷新", command=refresh, style="Secondary.TButton").grid(
+            row=0, column=3, sticky="ns"
+        )
+        specs = [
+            ("builder", "Builder", 186),
+            ("reason", "申请原因", 330),
+            ("type", "申请类型", 126),
+            ("time", "申请时间", 171),
+            ("source", "来源", 145),
+            ("candidate", "候选文件", 322),
         ]
         if history:
-            column_specs.insert(2, ("decision", "处理时间", 170))
-        self.tree = ttk.Treeview(table, columns=[x[0] for x in column_specs], show="tree headings",
-                                 style="Approvals.Treeview", selectmode="browse", height=8)
-        # Use the native tree column for an accessible label plus a small colored status mark.
+            specs.insert(2, ("decision", "处理时间", 170))
+        self.headings = {"#0": "审批状态", **{k: t for k, t, _ in specs}}
+        self.tree = ttk.Treeview(
+            table,
+            columns=[k for k, _, _ in specs],
+            show="tree headings",
+            style="Approvals.Treeview",
+            selectmode="browse",
+            height=6,
+        )
         style = ttk.Style(self)
         style.configure("Approvals.Treeview", indent=0)
-        style.layout("Approvals.Treeview.Item", [("Treeitem.padding", {
-            "sticky": "nswe", "children": [("Treeitem.image", {"side": "left", "sticky": "w"}),
-                                          ("Treeitem.text", {"side": "left", "sticky": "w"})],
-        })])
-        self.tree.heading("#0", text="审批状态", anchor="w")
-        self.tree.column("#0", width=104, minwidth=64, stretch=False, anchor="w")
+        style.layout(
+            "Approvals.Treeview.Item",
+            [
+                (
+                    "Treeitem.padding",
+                    {
+                        "sticky": "nswe",
+                        "children": [
+                            ("Treeitem.image", {"side": "left", "sticky": "w"}),
+                            ("Treeitem.text", {"side": "left", "sticky": "w"}),
+                        ],
+                    },
+                )
+            ],
+        )
+        for key, title, width in [("#0", "审批状态", 110), *specs]:
+            self.tree.heading(key, text=title, anchor="w", command=lambda k=key: self.sort_by(k))
+            self.tree.column(key, width=width, minwidth=66, stretch=False, anchor="w")
         self.dots = {}
-        for name, (fg, _) in {**STATUS_COLORS, "unknown": (MUTED, SOFT)}.items():
-            dot = tk.PhotoImage(master=self, width=21, height=13)
-            for x in range(3, 18):
-                for y in range(13):
-                    if (x - 10)**2 + (y - 6)**2 <= 11:
-                        dot.put(fg, (x, y))
-            self.dots[name] = dot
-        for key, title, width in column_specs:
-            self.tree.heading(key, text=title, anchor="w")
-            self.tree.column(key, width=width, minwidth=55, stretch=False, anchor="w")
-        self.tree.grid(row=0, column=0, sticky="nsew")
-        self.tree.tag_configure("alternate", background="#f5f8f7")
-        for side, axis, grid in (("vertical", "y", (0, 1, "ns")), ("horizontal", "x", (1, 0, "ew"))):
-            scroll = ttk.Scrollbar(table, orient=side, command=getattr(self.tree, axis + "view"))
-            self.tree.configure(**{axis + "scrollcommand": scroll.set})
-            scroll.grid(row=grid[0], column=grid[1], sticky=grid[2])
-        self.empty = tk.Label(self.tree, bg=CARD, fg=MUTED, font=(FONT, 12),
-                              text="暂无审批记录" if history else "当前没有待审批请求")
+        for label, (fg, bg) in {**STATUS_COLORS, "unknown": (MUTED, SOFT)}.items():
+            dot = tk.PhotoImage(master=self, width=25, height=16)
+            for x in range(5, 21):
+                for y in range(16):
+                    d = (x - 12) ** 2 + (y - 8) ** 2
+                    if d <= 48:
+                        dot.put(fg if d <= 14 else bg, (x, y))
+            self.dots[label] = dot
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        self._text_font = tkfont.Font(root=self, family=FONT, size=10)
+        self.tree.bind("<ButtonRelease-1>", lambda e: self.after_idle(self._fit_columns))
+        self.tree.tag_configure("alternate", background="#f7fbfa")
+        for axis, side, row, col, stick in (("x", "horizontal", 2, 0, "ew"), ("y", "vertical", 1, 1, "ns")):
+            bar = ttk.Scrollbar(table, orient=side, command=getattr(self.tree, axis + "view"))
+            self.tree.configure(**{axis + "scrollcommand": bar.set})
+            bar.grid(row=row, column=col, sticky=stick)
+        self.empty = ttk.Frame(self.tree)
+        self.empty_icon = tk.Canvas(
+            self.empty, width=116, height=86, background=CARD, bd=0, highlightthickness=0
+        )
+        self.empty_icon.pack()
+        self.empty_icon.create_oval(17, 2, 99, 84, fill="#e3f6f1", outline="")
+        for x, y, r, color in ((16, 19, 3, "#71cda9"), (102, 61, 3, "#85e2ca"), (108, 28, 2, "#82cfd1")):
+            self.empty_icon.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="")
+        self.empty_icon.create_polygon(35, 21, 75, 15, 82, 63, 42, 69, fill="#abe8db", outline="#79cbbb")
+        self.empty_icon.create_rectangle(39, 20, 78, 67, fill=CARD, outline="#15947a", width=2)
+        for y, w in ((31, 22), (40, 16), (49, 11)):
+            self.empty_icon.create_line(47, y, 47 + w, y, fill="#74c4b8", width=3, capstyle="round")
+        self.empty_icon.create_oval(61, 44, 88, 71, fill=ACCENT, outline=CARD, width=2)
+        self.empty_icon.create_line(69, 57, 73, 61, 80, 53, fill=CARD, width=2, capstyle="round")
+        self.empty_title = ttk.Label(self.empty, font=(FONT, 13, "bold"))
+        self.empty_title.pack(pady=(8, 4))
+        self.empty_hint = ttk.Label(self.empty, style="Muted.TLabel")
+        self.empty_hint.pack()
+        self.reset_button = ttk.Button(
+            self.empty, text="清除筛选", command=self.reset_filters, style="Ghost.TButton"
+        )
         self.tree.bind("<<TreeviewSelect>>", self._show_details)
-        if not history:
-            self.tree.bind("<Double-1>", self._double_click)
-            self.tree.bind("<Return>", lambda _: self._act(self.review))
-        reader = ttk.Frame(self.split, padding=(4, 10, 4, 0))
-        self.split.add(reader, minsize=110, stretch="always")
+        self.tree.bind("<Button-3>", self._context)
+        self.tree.bind("<Control-c>", lambda e: self._copy("reason"))
+        self.tree.bind("<Escape>", lambda e: self.reset_filters())
+        self.tree.bind("<Double-1>", self._double_click)
+        self.tree.bind("<Return>", lambda e: self.toggle_reader() if history else self._act(self.review))
+        self.tree.bind("<Configure>", self._fit_empty)
+        reader = self.reader = ttk.Frame(self.split, style="Card.TFrame", padding=(17, 12, 17, 14))
+        self.split.add(reader, minsize=152, stretch="always")
         head = ttk.Frame(reader)
-        head.pack(fill="x", pady=(0, 7))
-        self.title = ttk.Label(head, text="申请详情", font=(FONT, 12, "bold"))
-        self.title.pack(side="left")
-        self.badge = tk.Label(head, font=(FONT, 9, "bold"), padx=7, pady=2, bd=0)
-        self.primary = ttk.Button(head, text="审查申请", style="Accent.TButton",
-                                  command=lambda: self._act(self.review))
-        self.secondary = ttk.Button(head, text="删除历史记录" if history else "驳回申请",
-                                    style="Danger.TButton",
-                                    command=lambda: self._act(self.remove if history else self.reject))
-        self.secondary.pack(side="right")
+        head.pack(fill="x", pady=(0, 10))
+        head.columnconfigure(1, weight=1)
+        self.badge = tk.Label(head, font=(FONT, 9, "bold"), padx=8, pady=3, bd=0)
+        self.badge.grid(row=0, column=0, padx=(0, 10))
+        self.title = ttk.Label(head, font=(FONT, 12, "bold"), width=1)
+        self.title.grid(row=0, column=1, sticky="ew")
+        self.copy = ttk.Button(
+            head, text="复制原因", style="Ghost.TButton", command=lambda: self._copy("reason")
+        )
+        self.copy.grid(row=0, column=2, padx=2)
+        self.expand = ttk.Button(head, text="展开", style="Secondary.TButton", command=self.toggle_reader)
+        self.expand.grid(row=0, column=3, padx=4)
+        self.primary = ttk.Button(
+            head, text="开始审查", style="Accent.TButton", command=lambda: self._act(self.review)
+        )
+        self.secondary = ttk.Button(
+            head,
+            text="删除记录" if history else "驳回",
+            style="Danger.TButton",
+            command=lambda: self._act(self.remove if history else self.reject),
+        )
+        self.secondary.grid(row=0, column=4, padx=4)
         if not history:
-            self.primary.pack(side="right", padx=6)
+            self.primary.grid(row=0, column=5, padx=(4, 0))
+        tk.Frame(reader, bg=LINE, height=1).pack(fill="x")
         box = ttk.Frame(reader)
-        box.pack(fill="both", expand=True)
-        self.details = tk.Text(box, wrap="char", height=6, width=1, padx=12, pady=6, bg="#f4f8f7",
-                               fg=TEXT, relief="flat", font=(FONT, 11), spacing2=3,
-                               highlightthickness=1, highlightcolor=TEAL, highlightbackground=LINE)
+        box.pack(fill="both", expand=True, pady=(8, 0))
+        self.details = tk.Text(
+            box,
+            wrap="char",
+            height=8,
+            width=1,
+            padx=4,
+            pady=2,
+            bg=CARD,
+            fg=TEXT,
+            relief="flat",
+            font=(FONT, 11),
+            spacing2=5,
+            highlightthickness=0,
+            selectbackground="#a4ded1",
+            selectforeground=TEXT,
+        )
         scroll = ttk.Scrollbar(box, orient="vertical", command=self.details.yview)
         scroll.pack(side="right", fill="y")
         self.details.configure(yscrollcommand=scroll.set)
         self.details.pack(side="left", fill="both", expand=True)
-        self.details.tag_configure("label", font=(FONT, 9, "bold"), foreground=TEAL, spacing3=3)
-        self.details.tag_configure("auto", font=(FONT, 10, "bold"), foreground="#805316", spacing3=3)
-        self.details.tag_configure("meta", font=(FONT, 9), foreground=MUTED)
+        self.details.tag_configure("label", font=(FONT, 9, "bold"), foreground=ACCENT, spacing3=4)
+        self.details.tag_configure("auto", font=(FONT, 10, "bold"), foreground="#975006", spacing3=3)
+        self.details.tag_configure("note", font=(FONT, 10), foreground="#844916", spacing2=3)
+        self.details.tag_configure("meta", font=(FONT, 9), foreground=MUTED, spacing1=2)
+        self.details.tag_configure("quiet", font=(FONT, 9), foreground=MUTED)
+        self.bind("<Configure>", self._resize)
         self.update_rows([])
+
+    def _resize(self, event):
+        if event.widget != self:
+            return
+        if event.width < 715:
+            self.copy.grid_remove()
+        else:
+            self.copy.grid()
+        if event.width < 575:
+            self.count.grid_remove()
+        else:
+            self.count.grid()
+
+    def _fit_empty(self, event):
+        if event.height < 270:
+            self.empty_icon.pack_forget()
+        else:
+            self.empty_icon.pack(before=self.empty_title)
+
+    def focus_search(self):
+        if self._expanded:
+            self.toggle_reader()
+        self.search.focus_set()
+        self.search.select_range(0, "end")
+
+    def _focus_table(self, event=None):
+        self.tree.focus_set()
+        if self.tree.selection():
+            self.tree.see(self.tree.selection()[0])
+        return "break"
+
+    def reset_filters(self):
+        self._resetting = True
+        try:
+            self.query.set("")
+            self.choice.set(self.filter["values"][0])
+        finally:
+            self._resetting = False
+        self._filter()
+        self._focus_table()
+        return "break"
+
+    def toggle_reader(self):
+        if not self.selected_row():
+            return
+        if self._expanded:
+            self.split.paneconfigure(self.table, hide=False)
+            self.expand.configure(text="展开")
+            self._focus_table()
+        else:
+            self.split.paneconfigure(self.table, hide=True)
+            self.expand.configure(text="收起")
+            self.details.focus_set()
+        self._expanded = not self._expanded
+
+    def _copy(self, field, row=None):
+        row = row or self.selected_row()
+        if row and row.get(field):
+            self.clipboard_clear()
+            self.clipboard_append(str(row[field]))
+            self.copy.configure(text="已复制")
+            if self._copy_timer:
+                self.after_cancel(self._copy_timer)
+            self._copy_timer = self.after(1400, self._reset_copy)
+        return "break"
+
+    def _reset_copy(self):
+        self.copy.configure(text="复制原因")
+        self._copy_timer = None
+
+    def _context(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self.rows:
+            return
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        row = self.rows[iid]
+        if hasattr(self, "_menu"):
+            self._menu.destroy()
+        menu = self._menu = tk.Menu(self, tearoff=False, font=(FONT, 10))
+        for name, key in (
+            ("复制申请原因", "reason"),
+            ("复制 Builder 名称", "builder_id"),
+            ("复制候选路径", "candidate"),
+            ("复制请求 ID", "request_id"),
+        ):
+            menu.add_command(
+                label=name,
+                command=lambda k=key: self._copy(k, row),
+                state="normal" if row.get(key) else "disabled",
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def selected_row(self):
         ids = self.tree.selection()
@@ -269,74 +456,170 @@ class RequestPane(ttk.Frame):
             action(row)
 
     def _double_click(self, event):
-        if self.tree.identify_region(event.x, event.y) == "cell":
-            self._act(self.review)
+        iid = self.tree.identify_row(event.y)
+        if iid in self.rows and self.tree.identify_region(event.x, event.y) in {"cell", "tree"}:
+            self.tree.selection_set(iid)
+            if self.history:
+                self.toggle_reader()
+            else:
+                self._act(self.review)
+            return "break"
+
+    def sort_by(self, key):
+        self._descending = not self._descending if self._sort == key else key in ("time", "decision")
+        self._sort = key
+        for col, name in self.headings.items():
+            suffix = ("  ▼" if self._descending else "  ▲") if col == key else ""
+            self.tree.heading(col, text=name + suffix)
+        self._filter()
+
+    def _cell(self, row, key):
+        if key == "#0":
+            return status_label(row)
+        if key == "time":
+            return display_time(row.get("requested_at") or "")
+        if key == "decision":
+            return display_time(row.get("decided_at") or row.get("superseded_at") or "")
+        if key == "type":
+            return TYPES.get(row.get("request_type"), row.get("request_type") or "—")
+        field = {"builder": "builder_id", "source": "platform"}.get(key, key)
+        return " ".join(str(row.get(field) or "—").splitlines())
+
+    def _values(self, row, widths):
+        values = []
+        for key, width in widths.items():
+            text = self._cell(row, key)
+            if key in ("builder", "reason", "candidate", "source"):
+                max_width = width - 17
+                snippet = text[:max_width]
+                if len(snippet) < len(text) or self._text_font.measure(snippet) > max_width:
+                    lo, hi = 0, len(snippet)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if self._text_font.measure(snippet[:mid] + "…") <= max_width:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    text = snippet[:lo] + "…"
+            values.append(text)
+        return values
+
+    def _fit_columns(self):
+        if self.rows and self.tree.winfo_exists():
+            widths = {k: self.tree.column(k, "width") for k in self.tree["columns"]}
+            if widths != self._widths:
+                for iid, row in self.rows.items():
+                    self.tree.item(iid, values=self._values(row, widths))
+                self._widths = widths
 
     def update_rows(self, rows):
-        fresh = {str(r["request_id"]): r for r in rows if r.get("request_id")}
-        self.count.configure(text=("共 %d 条申请记录" if self.history else "%d 条申请等待处理") % len(fresh))
+        self._source = {str(r["request_id"]): r for r in rows if r.get("request_id")}
+        self._filter()
+
+    def _filter(self):
+        if getattr(self, "_resetting", False):
+            return
+        query, choice = self.query.get(), self.choice.get()
+        entries = [(i, r) for i, r in self._source.items() if matches(r, query, choice, self.history)]
+        if self._sort:
+            entries.sort(key=lambda pair: self._cell(pair[1], self._sort).casefold(), reverse=self._descending)
+        fresh = dict(entries)
+        total = len(self._source)
+        self.count.configure(text=f"{len(fresh)} / {total} 条" if total != len(fresh) else f"共 {total} 条")
+        selected = self.tree.selection()
         if fresh != self.rows or list(fresh) != list(self.rows):
-            selected = self.tree.selection()
+            self._widths = {k: self.tree.column(k, "width") for k in self.tree["columns"]}
             for iid in self.rows.keys() - fresh.keys():
                 self.tree.delete(iid)
-            for index, (iid, r) in enumerate(fresh.items()):
-                label = status_label(r)
-                vals = [r.get("builder_id"), " ".join(str(r.get("reason") or "—").splitlines())]
-                if self.history:
-                    vals.append(display_time(r.get("decided_at") or r.get("superseded_at") or ""))
-                vals.extend((display_time(r.get("requested_at") or ""), TYPES.get(r.get("request_type"), r.get("request_type") or "—"),
-                             r.get("candidate") or "—", r.get("platform") or "—"))
-                tags = ("alternate",) if index % 2 else ()
-                appearance = dict(values=vals, tags=tags, text=label, image=self.dots.get(label, self.dots["unknown"]))
+            for index, (iid, row) in enumerate(entries):
+                label = status_label(row)
+                appearance = dict(
+                    values=self._values(row, self._widths),
+                    text=label,
+                    tags=("alternate",) if index % 2 else (),
+                    image=self.dots.get(label, self.dots["unknown"]),
+                )
                 if self.tree.exists(iid):
                     self.tree.item(iid, **appearance)
                     self.tree.move(iid, "", index)
                 else:
                     self.tree.insert("", index, iid=iid, **appearance)
             self.rows = fresh
-            if fresh and (not selected or selected[0] not in fresh):
-                first = next(iter(fresh))
-                self.tree.selection_set(first)
-                self.tree.focus(first)
+            lost = not selected or selected[0] not in fresh
+            if lost and self._expanded:
+                self._expanded = False
+                self.split.paneconfigure(self.table, hide=False)
+                self.expand.configure(text="展开")
+            if fresh:
+                item = next(iter(fresh)) if lost else selected[0]
+                self.tree.selection_set(item)
+                self.tree.focus(item)
+                if lost:
+                    self.tree.see(item)
         if fresh:
             self.empty.place_forget()
         else:
-            self.empty.place(relx=.5, rely=.56, anchor="center")
+            if total:
+                self.empty_title.configure(text="没有匹配的申请")
+                self.empty_hint.configure(text="换个关键词或清除筛选条件")
+                self.reset_button.pack(pady=(8, 0))
+            else:
+                self.empty_title.configure(text="暂无审批记录" if self.history else "没有待审批的申请")
+                self.empty_hint.configure(
+                    text="处理过的申请会显示在这里" if self.history else "新申请会自动显示在这里，无需手动刷新"
+                )
+                self.reset_button.pack_forget()
+            self.empty.place(relx=0.5, rely=0.55, anchor="center")
+        if getattr(self, "_has_rows", None) != bool(fresh):
+            self.split.paneconfigure(self.reader, hide=not bool(fresh))
+            self._has_rows = bool(fresh)
         self._show_details()
 
     def _show_details(self, _event=None):
         row = self.selected_row()
         pending = bool(row and row.get("status") == "pending")
-        self.primary.state(["!disabled"] if pending else ["disabled"])
+        self.primary.state(["!disabled"] if pending and not self.history else ["disabled"])
         can_change = bool(row and (not pending if self.history else pending))
         self.secondary.state(["!disabled"] if can_change else ["disabled"])
+        self.copy.state(["!disabled"] if row and row.get("reason") else ["disabled"])
         diagnostic = self.auto_check(row) if pending else None
         if (row, diagnostic) == getattr(self, "_rendered", object()):
             return
         self._rendered = (row, diagnostic)
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
-        self.badge.pack_forget()
         if row:
             label = status_label(row)
             fg, bg = STATUS_COLORS.get(label, (MUTED, SOFT))
             self.badge.configure(text=label, bg=bg, fg=fg)
-            self.badge.pack(side="left", padx=10)
-            if diagnostic:
+            self.title.configure(text=row.get("builder_id") or "申请详情")
+            highlight = bool(diagnostic and diagnostic[0] not in ("自动审批已关闭", "自动审批检查"))
+            if highlight:
                 heading, explanation = diagnostic
                 self.details.insert("end", heading + "\n", "auto")
-                self.details.insert("end", explanation + "\n\n")
+                self.details.insert("end", explanation + "\n\n", "note")
             self.details.insert("end", "申请原因\n", "label")
             self.details.insert("end", str(row.get("reason") or "申请人未填写原因。"))
             note = row.get("decision_note") or row.get("note") or ENDED.get(row.get("status"))
             if note:
                 self.details.insert("end", "\n\n处理说明\n", "label")
                 self.details.insert("end", str(note))
-            meta = [("Builder", row.get("builder_id")), ("候选文件", row.get("candidate")),
-                    ("来源", " / ".join(str(row[k]) for k in ("platform", "session_title", "session_id") if row.get(k))),
-                    ("申请时间", row.get("requested_at")), ("处理时间", row.get("decided_at") or row.get("superseded_at")),
-                    ("处理人", row.get("decided_by")), ("请求 ID", row.get("request_id"))]
-            self.details.insert("end", "\n\n" + "\n".join(f"{k}   {v}" for k, v in meta if v), "meta")
-        else:
-            self.details.insert("end", "选择一条申请，即可查看完整原因和来源。", "meta")
+            if diagnostic and not highlight:
+                self.details.insert("end", "\n\n" + "  ·  ".join(diagnostic), "quiet")
+            meta = [
+                ("Builder", row.get("builder_id")),
+                ("申请类型", self._cell(row, "type")),
+                ("候选文件", row.get("candidate")),
+                (
+                    "来源",
+                    " / ".join(str(row[k]) for k in ("platform", "session_title", "session_id") if row.get(k)),
+                ),
+                ("申请时间", row.get("requested_at")),
+                ("处理时间", row.get("decided_at") or row.get("superseded_at")),
+                ("处理人", row.get("decided_by") or row.get("approved_by")),
+                ("请求 ID", row.get("request_id")),
+            ]
+            self.details.insert("end", "\n\n申请信息\n", "label")
+            self.details.insert("end", "\n".join(f"{k}    {v}" for k, v in meta if v), "meta")
         self.details.configure(state="disabled")
+        self.details.yview_moveto(0)

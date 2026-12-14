@@ -69,11 +69,19 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-Double-click `AEDT Builder Approver.exe` to open the approval desk. In **待审批**,
-select a request to read or copy its full reason. Drag a column boundary to adjust
-its width or the divider below the table to give the request details more room.
-Choose **审查申请** to inspect the candidate and its diff, or **驳回申请** to
-return a rejection to the requester.
+[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.4/AEDT.Builder.Approver.exe).
+Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.4/v1.8.4.SHA256SUMS.txt).
+Exit the previous approval app before launching the new copy. AEDT can stay open.
+
+![Pending requests and an automatic approval explanation with simulated data](approver.png)
+
+In **待审批**, press **Ctrl+F** to search by Builder, reason or source.
+Click a heading to sort, drag column boundaries to change widths or resize
+the details pane with the divider. Select **展开** to read the full explanation.
+Right-click a row to copy the reason, Builder name, path or request ID.
+Double-click a pending row or choose **开始审查** to inspect the candidate,
+including a new registration. **驳回** returns a rejection after confirmation.
+Use **F5** to refresh and **F1** for the shortcut list.
 
 **审批历史** includes pending requests and completed decisions. It distinguishes
 manual and automatic approvals. Deleting a completed history row clears its

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.4 - 2026-12-15
+
+- Redesign AEDT Builder Approver for Windows with a green and teal workspace,
+  a compact navigation rail, keyboard shortcuts and a new multi-size icon.
+- Search and sort requests, filter history by decision, expand long reasons
+  and view the full review summary with the decision buttons always visible.
+- Keep pending registrations selected across refreshes. Clear the old candidate
+  when switching Builders and check for a changed record before rejection or
+  history deletion. A new Builder can be inspected before registration.
+- Wait for confirmation before starting low-risk automatic approval. The
+  existing approval rules and AEDT session permissions are unchanged.
+
 ## 1.8.3 - 2026-12-14
 
 - Adopt an existing AEDT window after the operator confirms the selected PID

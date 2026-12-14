@@ -33,11 +33,10 @@ from approval_apply import apply_request, commit_entry, commit_manual_entry, mer
 from approval_watch import ApprovalWatcher
 from approver_version import VERSION
 from approver_profile import DEFAULT_GUARD as GUARD_DIR, desktop_paths
-from approval_workspace import (
-    BG, CARD, FONT, LINE, MUTED, NAVY, TEAL, TEXT, RequestPane, apply_modern_style, describe_auto_reason,
-)
+from approval_workspace import RequestPane, describe_auto_reason
+from approver_theme import ACCENT, BG, CARD, FONT, LINE, NAVY, TEXT, apply_modern_style
+from approver_shell import Shell, confirm_review
 from auto_approval import auto_approve_pending
-from builder_schema import detect_candidate_schema, detect_suggestions
 from notify import windows_toast
 from optimization_view import gate_for_campaign, is_optimizer_run, read_recent
 from schema_editor import SchemaEditorDialog
@@ -171,25 +170,26 @@ class ApproverApp:
         self._reviewed_request_id: str | None = None
 
         root.title("AEDT Builder Approver")
-        width = min(1240, max(640, root.winfo_screenwidth() - 65))
-        height = min(840, max(480, root.winfo_screenheight() - 110))
+        width = min(1360, max(640, root.winfo_screenwidth() - 65))
+        height = min(900, max(480, root.winfo_screenheight() - 110))
         root.geometry(f"{width}x{height}")
         root.minsize(min(width, 740), min(height, 500))
         root.configure(bg=BG)
         apply_modern_style(root)
-        self._build_header(root)
-        self.pages = ttk.Notebook(root)
-        self.pages.pack(fill="both", expand=True, padx=14, pady=(10, 12))
+        self.shell = Shell(self, asset_path)
+        self.pages = ttk.Notebook(self.shell.body)
+        self.pages.pack(fill="both", expand=True, padx=20, pady=(0, 18))
         pane_options = dict(refresh=self._refresh_pending_requests, review=self._load_request,
                             reject=self._reject_request, remove=self._delete_history,
                             auto_check=self._auto_diagnostic)
         self.inbox_view = RequestPane(self.pages, history=False, **pane_options)
         self.history_view = RequestPane(self.pages, history=True, **pane_options)
-        self.editor = ttk.Frame(self.pages, padding=10)
+        self.editor = ttk.Frame(self.pages, padding=14, style="Card.TFrame")
         self.pages.add(self.inbox_view, text="待审批")
         self.pages.add(self.history_view, text="审批历史")
         self.pages.add(self.editor, text="Builder 审查")
         self._build_editor()
+        self.shell.select()
         self.pages.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self.refresh()
         self._restore_ui_state()
@@ -210,12 +210,20 @@ class ApproverApp:
         self.root.after(1500, self._tick_auto_approval)
 
     def _build_editor(self) -> None:
-        split = tk.PanedWindow(self.editor, orient="horizontal", sashwidth=7, bg=LINE,
+        actions = ttk.Frame(self.editor, padding=(4, 12, 4, 2))
+        actions.pack(side="bottom", fill="x")
+        tk.Frame(self.editor, bg=LINE, height=1).pack(side="bottom", fill="x", pady=(8,0))
+        ttk.Button(actions, text="返回待审批", command=lambda: self.shell.navigate(0)).pack(side="left")
+        ttk.Button(actions, text="批准并更新清单", command=self.apply_approval,
+                   style="Accent.TButton").pack(side="right")
+        ttk.Button(actions, text="检查候选版本", command=self.check_candidate,
+                   style="Secondary.TButton").pack(side="right", padx=8)
+        split = tk.PanedWindow(self.editor, orient="horizontal", sashwidth=5, bg=LINE,
                                relief="flat", bd=0, opaqueresize=True)
         split.pack(fill="both", expand=True)
         left = ttk.Frame(split)
         split.add(left, minsize=285, stretch="always")
-        canvas = tk.Canvas(left, width=540, height=400, bg=CARD, bd=0, highlightthickness=0)
+        canvas = tk.Canvas(left, width=385, height=400, bg=CARD, bd=0, highlightthickness=0)
         bar = ttk.Scrollbar(left, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
@@ -225,7 +233,7 @@ class ApproverApp:
         form.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
         def section(title):
-            ttk.Label(form, text=title, foreground=TEAL, font=(FONT, 12, "bold")).pack(
+            ttk.Label(form, text=title, foreground=ACCENT, font=(FONT, 12, "bold")).pack(
                 anchor="w", pady=(12, 6))
         def path_row(variable, command):
             row = ttk.Frame(form)
@@ -254,7 +262,7 @@ class ApproverApp:
         self.status_label = ttk.Label(form, textvariable=self.status_var, style="Muted.TLabel", wraplength=380)
         self.status_label.pack(anchor="w", pady=4)
         self.detail = scrolledtext.ScrolledText(form, height=4, width=1, wrap="char", state="disabled",
-                                                fg=TEXT, bg="#f3f7f6", relief="flat", font=("Consolas", 9),
+                                                fg=TEXT, bg="#f3f8f6", relief="flat", font=("Consolas", 9),
                                                 padx=8, pady=5)
         self.detail.pack(fill="x")
         row = ttk.Frame(form)
@@ -284,26 +292,25 @@ class ApproverApp:
         ttk.Button(row, text="打开文件夹", command=self.open_candidate_dir).pack(side="left")
         ttk.Button(row, text="编辑来源信息", command=self.edit_source).pack(side="left", padx=5)
         self.full_diff_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(form, text="显示完整差异", variable=self.full_diff_var).pack(anchor="w", pady=5)
-        row = ttk.Frame(form)
-        row.pack(fill="x", pady=3)
-        ttk.Button(row, text="检查候选版本", command=self.check_candidate).pack(side="left")
-        ttk.Button(row, text="批准并更新清单", command=self.apply_approval,
-                   style="Accent.TButton").pack(side="left", padx=5)
 
         right = ttk.Frame(split, padding=(12, 5))
         split.add(right, minsize=240, stretch="always")
-        ttk.Label(right, text="检查记录", font=(FONT, 12, "bold")).pack(anchor="w", pady=(4, 7))
-        self.log = scrolledtext.ScrolledText(right, width=30, height=7, wrap="char", state="disabled",
+        log_head = ttk.Frame(right)
+        log_head.pack(fill="x", pady=(3,8))
+        ttk.Label(log_head, text="检查记录", font=(FONT, 12, "bold")).pack(side="left")
+        ttk.Checkbutton(log_head, text="  显示完整差异", variable=self.full_diff_var).pack(side="right")
+        self.log = scrolledtext.ScrolledText(right, width=54, height=7, wrap="char", state="disabled",
                                              bg=NAVY, fg="#e3f1ee", relief="flat", font=("Consolas", 10),
                                              padx=12, pady=9)
+        self.log.tag_configure("plus", foreground="#75ebca")
+        self.log.tag_configure("minus", foreground="#ff9da7")
+        self.log.tag_configure("section", foreground="#89e3e3", spacing1=5, spacing3=3)
         self.log.pack(fill="both", expand=True)
         self.optimization_var = tk.StringVar()
         opt_info = ttk.Label(right, textvariable=self.optimization_var, style="Muted.TLabel", wraplength=350)
         opt_info.pack(fill="x", pady=6)
         right.bind("<Configure>", lambda e: opt_info.configure(wraplength=max(120, e.width - 26)))
-        self.optimization_button = ttk.Button(right, text="优化运行", command=self.show_optimization_runs)
-        self.optimization_button.pack(anchor="w")
+        ttk.Button(right, text="查看运行记录", command=self.show_optimization_runs).pack(anchor="w")
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(6, 0))
         ttk.Checkbutton(row, text="桌面通知", variable=self.notifications_var,
@@ -313,7 +320,7 @@ class ApproverApp:
             canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
             return "break"
         def bind_wheel(widget):
-            if isinstance(widget, (tk.Text, ttk.Combobox)):
+            if isinstance(widget, tk.Text):
                 return
             widget.bind("<MouseWheel>", wheel, add="+")
             for child in widget.winfo_children():
@@ -323,7 +330,11 @@ class ApproverApp:
     # ---- helpers -----------------------------------------------------
     def _log(self, text: str) -> None:
         self.log.configure(state="normal")
-        self.log.insert("end", text.rstrip() + "\n")
+        for line in text.rstrip().splitlines() or [""]:
+            tag = "plus" if line.startswith("+") else "minus" if line.startswith("-") else (
+                "section" if line.startswith(("===", "[request]", "[apply]")) else "normal"
+            )
+            self.log.insert("end", line + "\n", tag)
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -392,6 +403,9 @@ class ApproverApp:
 
     def _toggle_auto_approval(self) -> None:
         if self.auto_approval_var.get():
+            # A native confirmation pumps Tk events, including the periodic scan.
+            # Do not expose an enabled preference until the operator confirms it.
+            self.auto_approval_var.set(False)
             ok = messagebox.askyesno(
                 "开启低风险自动批准？",
                 "开启后，每 5 秒检查一次待审批申请。符合条件的候选会自动写入批准清单。\n\n"
@@ -402,10 +416,10 @@ class ApproverApp:
                 "涉及文件、系统或求解器操作的首次注册需手动审查。\n\n"
                 "未自动通过的申请会保留在待审批列表，具体原因显示在申请详情中。"
                 "这些检查依赖当前账户下的文件完整性，请只为可信来源开启。",
+                parent=self.root, default=messagebox.NO,
             )
-            if not ok:
-                self.auto_approval_var.set(False)
-            else:
+            if ok:
+                self.auto_approval_var.set(True)
                 self._auto_skips.clear()
                 self._auto_scan_error = ""
         else:
@@ -491,6 +505,7 @@ class ApproverApp:
 
     # ---- approval request inbox --------------------------------------
     def _on_tab_changed(self, _event=None) -> None:
+        self.shell.select()
         if self.pages.select() != str(self.editor):
             self._refresh_pending_requests()
 
@@ -502,15 +517,14 @@ class ApproverApp:
             live_keys = {self._auto_scan_key(row) for row in self.pending_requests}
             self._auto_skips = {key: value for key, value in self._auto_skips.items() if key in live_keys}
             self.inbox_view.update_rows(self.pending_requests)
-            self.pages.tab(self.inbox_view, text="待审批  %d" % len(self.pending_requests))
             if self.pages.select() == str(self.history_view):
                 self.history_view.update_rows(list_history())
-            if self._active_request:
-                active_id = self._active_request["request_id"]
-                if all(row.get("request_id") != active_id for row in self.pending_requests):
-                    self._active_request = None
-                    self._log("[request] 此申请已处理，请回到待审批列表查看最新请求。")
+            if self._active_request and self._active_request not in self.pending_requests:
+                self._active_request = None
+                self._log("[request] 此申请已变更或处理，请回到待审批列表查看最新请求。")
+            self.shell.updated()
         except (OSError, ValueError, TimeoutError) as exc:
+            self.shell.updated(False)
             self._log("读取审批队列失败：%s" % exc)
             self.inbox_view.count.configure(text="暂时无法刷新审批队列")
             self.history_view.count.configure(text="暂时无法刷新审批记录")
@@ -537,13 +551,7 @@ class ApproverApp:
         self.builder_var.set(builder)
         self.current_id = builder
         self.candidate_var.set(candidate)
-        if request.get("request_type") == "new_builder":
-            self.status_var.set("新 Builder · 等待注册")
-            self.status_label.configure(foreground=TEAL)
-            spec = request.get("new_builder") or {}
-            self._set_detail("入口：%s\n输出目录：%s" % (spec.get("entrypoint", "run"), ", ".join(spec.get("output_roots") or [])))
-        else:
-            self.check_current()
+        self.check_current()
         self.pages.select(self.editor)
         self._log("[request] %s · %s" % (request["request_id"][:12], builder))
         if request.get("request_type") == "schema_only":
@@ -555,7 +563,7 @@ class ApproverApp:
             return
         try:
             decide_request(row["request_id"], "denied", decided_by=getpass.getuser(),
-                           allowlist_path=self.allowlist_path)
+                           allowlist_path=self.allowlist_path, expected=row)
         except (ValueError, OSError, TimeoutError) as exc:
             messagebox.showerror("驳回失败", str(exc), parent=self.root)
         self._refresh_pending_requests()
@@ -565,7 +573,7 @@ class ApproverApp:
                                    row.get("builder_id"), icon="warning", default="no", parent=self.root):
             return
         try:
-            delete_history(row["request_id"])
+            delete_history(row["request_id"], expected=row)
         except (ValueError, OSError, TimeoutError) as exc:
             messagebox.showerror("删除失败", str(exc), parent=self.root)
         self._refresh_pending_requests()
@@ -586,7 +594,8 @@ class ApproverApp:
         aster = sum(1 for row in self.optimization_rows if is_optimizer_run(row))
         manual = len(self.optimization_rows) - aster
         try:
-            self.optimization_button.configure(text="优化运行 (%d)" % len(self.optimization_rows))
+            self.shell.items[3].count = len(self.optimization_rows) or None
+            self.shell.items[3].paint()
             latest = self.optimization_rows[0] if self.optimization_rows else None
             if latest is None:
                 self.optimization_var.set("最近优化/建模运行：暂无")
@@ -618,7 +627,17 @@ class ApproverApp:
             padding=10,
         ).pack(fill="x")
         columns = ("time", "source", "campaign", "builder", "candidate", "status", "gate")
-        tree = ttk.Treeview(dialog, columns=columns, show="headings", selectmode="browse")
+        dialog.configure(bg=CARD)
+        table = ttk.Frame(dialog)
+        table.pack(fill="both", expand=True, padx=10)
+        table.rowconfigure(0, weight=1)
+        table.columnconfigure(0, weight=1)
+        tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
+        vbar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        hbar = ttk.Scrollbar(table, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
         for key, title, width in (
             ("time", "时间", 155),
             ("source", "来源", 110),
@@ -630,11 +649,12 @@ class ApproverApp:
         ):
             tree.heading(key, text=title)
             tree.column(key, width=width, anchor="w", stretch=key in {"campaign", "candidate"})
-        tree.pack(fill="both", expand=True, padx=10)
+        tree.grid(row=0, column=0, sticky="nsew")
         row_by_iid: dict[str, dict] = {}
 
         def refresh() -> None:
             tree.delete(*tree.get_children())
+            row_by_iid.clear()
             self._refresh_optimization_runs()
             for index, row in enumerate(self.optimization_rows):
                 iid = "%s:%d" % (row.get("at_utc", "run"), index)
@@ -691,6 +711,8 @@ class ApproverApp:
     # ---- chrome ------------------------------------------------------
     def _toggle_debug_mode(self) -> None:
         enabled = self.debug_mode_var.get()
+        if enabled:
+            self.debug_mode_var.set(False)
         if enabled and not messagebox.askyesno(
             "确认启用调试模式？",
             "调试模式仅适用于当前 Windows 账号的 ansys-aedt-debug 入口。"
@@ -709,35 +731,6 @@ class ApproverApp:
         except OSError as exc:
             messagebox.showerror("调试模式设置失败", str(exc), parent=self.root)
         self.debug_mode_var.set(debug_mode_enabled())
-
-    def _build_header(self, root: tk.Tk) -> None:
-        header = tk.Frame(root, bg=NAVY, padx=20, pady=10)
-        header.pack(fill="x")
-        self._logo_img = None
-        logo_path = asset_path("aedt_builder_approver_64.png")
-        if logo_path.is_file():
-            self._logo_img = tk.PhotoImage(file=str(logo_path)).subsample(2)
-            tk.Label(header, image=self._logo_img, bg=NAVY, bd=0).pack(side="left", padx=(0, 10))
-        brand = tk.Frame(header, bg=NAVY)
-        brand.pack(side="left")
-        tk.Label(brand, text=f"AEDT BUILDER · {VERSION}", font=("Segoe UI", 8, "bold"),
-                 bg=NAVY, fg="#9cd8cf").pack(anchor="w")
-        tk.Label(brand, text="AEDT Builder Approver", font=(FONT, 17, "bold"),
-                 bg=NAVY, fg="white").pack(anchor="w")
-        self.auto_check = ttk.Checkbutton(header, text="低风险自动审批", style="Header.TCheckbutton",
-                                          variable=self.auto_approval_var, command=self._toggle_auto_approval)
-        self.auto_check.pack(side="right")
-        tk.Label(header, textvariable=self.auto_approval_status_var, bg=NAVY, fg="#a5c9c1",
-                 font=(FONT, 9)).pack(side="right", padx=9)
-        self.debug_check = ttk.Checkbutton(header, text="调试模式", style="Header.TCheckbutton",
-                                           variable=self.debug_mode_var, command=self._toggle_debug_mode)
-        self.debug_check.pack(side="right", padx=(0, 12))
-        icon_path = asset_path("aedt_builder_approver.ico")
-        if icon_path.is_file():
-            try:
-                root.iconbitmap(str(icon_path))
-            except Exception:  # noqa: BLE001
-                pass
 
     # ---- paths -------------------------------------------------------
     def browse_allowlist(self) -> None:
@@ -785,34 +778,47 @@ class ApproverApp:
                 self.allowlist_path = new_path
             self.data = load_allowlist(self.allowlist_path)
             ids = sorted(self.data.get("builders", {}))
+            # A pending registration is not yet in the allowlist. Keep its identity
+            # across both manual refresh and other requests being auto-approved.
+            if self._active_request and self.current_id and self.current_id not in ids:
+                ids.append(self.current_id)
             self.builder_combo["values"] = ids
             if ids:
-                if self.current_id not in ids:
-                    self.current_id = ids[0]
-                self.builder_var.set(self.current_id)
+                self.builder_var.set(self.current_id if self.current_id in ids else ids[0])
                 self.on_select()
             else:
+                self.builder_var.set("")
+                self.on_select()
                 self.status_var.set("allowlist 中没有 builder")
         except Exception as exc:  # noqa: BLE001
             self.status_var.set("无法读取 allowlist: %s" % exc)
             self._log("错误: %r" % (exc,))
 
     def on_select(self) -> None:
-        if self.builder_var.get() != self.current_id:
+        if (self.builder_var.get() or None) != self.current_id:
             self._active_request = None
             self._reviewed_request_id = None
+            if self.current_id:
+                self.candidate_var.set("")
         self.current_id = self.builder_var.get() or None
         self.check_current()
         self._update_candidate_status()
 
     def check_current(self) -> None:
         entry = self._entry()
+        if self._active_request and self._active_request.get("request_type") == "new_builder" and not entry:
+            self.status_var.set("新 Builder · 等待注册")
+            self.status_label.configure(foreground=ACCENT)
+            spec = self._active_request.get("new_builder") or {}
+            self._set_detail("入口：%s\n输出目录：%s" % (spec.get("entrypoint", "run"), ", ".join(spec.get("output_roots") or [])))
+            return
         if not entry:
+            self._set_detail("")
             self.status_var.set("未选择 builder")
             return
         try:
             ok, script, expected, actual = check_builder(entry)
-            self.status_var.set("✅ 已批准副本一致" if ok else "❌ 已批准副本与 allowlist 不一致")
+            self.status_var.set("已批准副本与清单一致" if ok else "文件与批准清单不一致")
             self.status_label.configure(foreground="#1b7f3a" if ok else "#b00020")
             approval = entry.get("approval") if isinstance(entry, dict) else None
             approval_line = ""
@@ -965,9 +971,12 @@ class ApproverApp:
     def check_candidate(self) -> None:
         entry = self._entry()
         candidate = self._candidate()
-        if not entry or candidate is None or not candidate.is_file():
-            messagebox.showwarning("缺少文件", "请先选择 builder 和候选脚本文件。")
+        request = self._active_request or self.request_meta or {}
+        new_builder = request.get("request_type") == "new_builder" and not entry
+        if (not entry and not new_builder) or candidate is None or not candidate.is_file():
+            messagebox.showwarning("缺少文件", "请先选择 Builder 和候选脚本文件。")
             return
+        entry = entry or {}
         current = Path(str(entry.get("script", "")))
         before = current.read_text(encoding="utf-8", errors="replace").splitlines() if current.is_file() else []
         after = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -986,13 +995,14 @@ class ApproverApp:
                 changes.append("+ " + line.strip()[:140])
             for line in before[i1:i2][:3]:
                 changes.append("- " + line.strip()[:140])
-        source = format_source(self.request_meta)
-        self._log("\n=== 候选检查摘要（默认精简）===")
+        source = format_source(request)
+        self._log("\n=== 首次注册检查 ===" if new_builder else "\n=== 候选检查摘要 ===")
         self._log("builder: %s" % self.current_id)
-        self._log("当前已批准: %s（%d 行, sha256 %s）" % (current, len(before), current_hash[:16]))
+        if not new_builder:
+            self._log("当前已批准: %s（%d 行, sha256 %s）" % (current, len(before), current_hash[:16]))
         self._log("候选新版本: %s（%d 行, sha256 %s）" % (candidate, len(after), candidate_hash[:16]))
         self._log("请求来源: %s" % source)
-        self._log("请求时间: %s" % request_time(self.request_meta, candidate))
+        self._log("请求时间: %s" % request_time(request, candidate))
         self._log("变更: 新增 +%d 行 / 删除 -%d 行 / 变更块 %d 处" % (added, removed, blocks))
         if changes:
             self._log("\n关键变更行（最多前 12 条）:")
@@ -1005,10 +1015,10 @@ class ApproverApp:
             self._log("\n=== 完整差异（最多显示 2000 行）===")
             self._log("\n".join(diff[:2000]) if diff else "(无文本差异)")
         else:
-            self._log("\n（默认只看摘要；需要全文请勾选“显示完整差异（可选）”后再点“检查候选版本”）")
+            self._log("\n（默认只看摘要；需要全文请勾选“显示完整差异”后再点“检查候选版本”）")
         self._log(
             "\n检查清单：几何/边界/端口、是否删除工程、是否额外启动 AEDT、输出路径是否越界。\n"
-            "确认无误后点击“批准并更新 allowlist”。"
+            "确认无误后点击“批准并更新清单”。"
         )
 
     # ---- approval ----------------------------------------------------
@@ -1040,22 +1050,22 @@ class ApproverApp:
         except Exception as exc:
             messagebox.showerror("审批失败", str(exc))
             return
-        message = (
-            ("确认注册这个新 builder？\n\n" if is_new else "确认已完成人工 review，并批准新的 builder 版本？\n\n")
-            + "Builder: %s\n请求来源: %s\n请求时间: %s\n请求说明: %s\n当前 hash: %s\n候选 hash: %s\n参数数量: %d"
-            "\n参数表自动补全: %s"
-            % (
-                self.current_id,
-                source,
-                requested_at,
-                reason or "(未填写)",
-                old_hash or "(新 builder)",
-                new_hash,
-                len(merged_params),
-                ", ".join(schema_changes) if schema_changes else "无",
-            )
-        )
-        if not messagebox.askyesno("确认批准", message):
+        reviewed_id = self.current_id
+        sections = [
+            ("Builder", str(reviewed_id)),
+            ("申请来源与时间", f"{source}  ·  {requested_at}"),
+            ("申请原因", reason or "未填写"),
+            ("候选文件", str(candidate)),
+            ("当前版本 · SHA-256", old_hash or "首次注册"),
+            ("候选版本 · SHA-256", new_hash),
+            ("参数数量", str(len(merged_params))),
+            ("自动补全的参数", ", ".join(schema_changes) if schema_changes else "无"),
+        ]
+        if not confirm_review(self.root, is_new=is_new, sections=sections):
+            return
+        if (reviewed_id != self.current_id or candidate != self._candidate()
+                or (self._reviewed_request_id and self._active_request != request)):
+            messagebox.showinfo("申请已更新", "请重新查看最新的申请，再确认批准。", parent=self.root)
             return
         try:
             if request.get("request_id"):

@@ -12,11 +12,11 @@ from typing import Any
 
 try:
     from guard_approval_records import TERMINAL_STATUSES, reconciled_decision, valid_request_id
-    from guard_file_lock import file_lock, inbox_transaction
+    from guard_file_lock import file_lock as file_lock, inbox_transaction
 except ModuleNotFoundError:  # Running python tools/builder_approver_gui.py from a checkout
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from guard_approval_records import TERMINAL_STATUSES, reconciled_decision, valid_request_id
-    from guard_file_lock import file_lock, inbox_transaction
+    from guard_file_lock import file_lock as file_lock, inbox_transaction
 
 
 def requests_root() -> Path:
@@ -102,8 +102,18 @@ def list_history() -> list[dict[str, Any]]:
     return sorted(visible, key=lambda row: (_activity_time(row), row["_mtime"]), reverse=True)
 
 
+def _check_displayed_request(data: dict[str, Any], expected: dict[str, Any] | None) -> None:
+    """Compare the displayed snapshot inside the transaction, excluding list metadata."""
+    if expected is not None:
+        def contents(row):
+            return {k: v for k, v in row.items() if k not in {"_mtime", "request_path"}}
+
+        if contents(data) != contents(expected):
+            raise ValueError("记录已更新，请刷新列表并重新确认。")
+
+
 @inbox_transaction(requests_root)
-def delete_history(request_id: str) -> None:
+def delete_history(request_id: str, *, expected: dict[str, Any] | None = None) -> None:
     """Erase the operator-facing details. MCP waiters and daily limits retain a receipt."""
     if not valid_request_id(request_id):
         raise ValueError("无效的审批编号")
@@ -113,6 +123,7 @@ def delete_history(request_id: str) -> None:
         raise ValueError("仅能删除已结束的记录，请先处理待审批请求")
     if data.get("history_deleted"):
         return
+    _check_displayed_request(data, expected)
     receipt = {key: data[key] for key in (
         "schema_version", "request_id", "builder_id", "status", "requested_at", "decided_at",
         "superseded_by", "approved_sha256",
@@ -265,6 +276,7 @@ def decide_request(
     decided_by: str = "",
     note: str = "",
     allowlist_path: str | Path | None = None,
+    expected: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if status not in {"approved", "denied", "expired", "cancelled"}:
         raise ValueError("invalid decision status: %s" % status)
@@ -281,6 +293,7 @@ def decide_request(
         raise ValueError("request not found: %s" % request_id)
     if str(data.get("status") or "") != "pending":
         raise ValueError("request %s is already %s" % (request_id, data.get("status")))
+    _check_displayed_request(data, expected)
     data.update(
         {
             "status": status,

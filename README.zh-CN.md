@@ -2,7 +2,13 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
-**1.8.3 新增[接管已打开的 AEDT 窗口](#接管已打开的-aedt-窗口)**。配合 Aster 2.0.2，确认目标窗口后即可读取当前设计的报告，无需关闭工程。
+**[下载 Windows 版 AEDT Builder Approver 1.8.4](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.4/AEDT.Builder.Approver.exe)** · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.4)
+
+按 Ctrl+F 搜索 Builder、申请原因或来源。双击待审批项进入审查，点击“展开”阅读完整说明。在审批历史中可按处理状态筛选。按 F1 查看全部快捷键。更新桌面端时，先退出旧版审批程序，再打开新版。AEDT 窗口可以保持打开。
+
+![新版审批工作台显示模拟申请和自动审批跳过原因](docs/approver.png)
+
+通过[接管已打开的 AEDT 窗口](#接管已打开的-aedt-窗口)功能，配合 Aster 2.0.2，确认目标窗口后即可读取当前设计的报告，无需关闭工程。
 
 ## 导出与审批
 
