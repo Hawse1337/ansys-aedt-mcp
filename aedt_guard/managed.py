@@ -1,12 +1,7 @@
 """Managed AEDT session registry.
 
-The guard only protects sessions it can *prove* it launched. This module keeps a
-small state file recording every AEDT process started through the guard (PID,
-process creation time, gRPC port, launch source) and refuses attach attempts to
-sessions that are not in that registry. A same-privilege process can still start
-AEDT directly; the registry turns that from a silent bypass into a visible one
-(``guard_status`` lists it as unmanaged) and makes attach-by-the-guard fail
-unless the operator explicitly opts in with ``AEDT_MCP_ALLOW_UNMANAGED=1``.
+The registry distinguishes guard launches from operator-confirmed, borrowed
+windows. Unregistered sessions remain visible but cannot be used directly.
 
 This is bookkeeping and a fail-closed control, not an OS sandbox. The registry is
 a file in the user profile, so a same-user shell can forge it; treat the guard as
@@ -55,15 +50,21 @@ def _locked():
     return file_lock(state_dir() / LOCK_NAME)
 
 
-def _read() -> list[dict[str, Any]]:
+def _read(*, strict: bool = False) -> list[dict[str, Any]]:
     path = registry_path()
     if not path.is_file():
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
     records = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(records, list):
+        if strict:
+            raise ValueError("Invalid managed session registry")
+        return []
     valid: list[dict[str, Any]] = []
     for record in records or []:
         if not isinstance(record, dict):
@@ -78,6 +79,8 @@ def _read() -> list[dict[str, Any]]:
         if port is not None and (not isinstance(port, int) or isinstance(port, bool)):
             continue
         valid.append(record)
+    if strict and len(valid) != len(records):
+        raise ValueError("Cannot change a damaged managed session registry")
     return valid
 
 
@@ -128,6 +131,8 @@ def _is_alive(record: dict[str, Any]) -> bool:
     name, created = identity
     if name not in {"ansysedt.exe", "ansysedt"}:
         return False
+    if record.get("source") == "operator.adopted":
+        return recorded == created
     return abs(float(recorded) - created) <= _MAX_CREATE_TIME_DRIFT
 
 
@@ -208,6 +213,8 @@ def mark_verified(*, pid: int | None = None, port: int | None = None) -> bool:
         records = _read()
         changed = False
         for record in records:
+            if record.get("source") == "operator.adopted":
+                continue
             if pid is not None and record.get("pid") == int(pid):
                 record["verified"] = True
                 changed = True
@@ -234,12 +241,12 @@ def _fresh(record: dict[str, Any], window_s: float = 900.0) -> bool:
 
 
 def is_managed(*, pid: int | None = None, port: int | None = None) -> bool:
-    """True only when a live, verified record proves ownership of the PID/port.
+    """True only for a launch, never for a borrowed window with limited rights.
 
     A spawn-time record is accepted for PID attaches only while a launch is still in
     flight (its readiness probe must pass); port attaches always need verification.
     """
-    records = _read()
+    records = [r for r in _read() if r.get("source") != "operator.adopted"]
     if pid is not None:
         for record in records:
             if record.get("pid") != int(pid):
@@ -307,7 +314,7 @@ def scan_aedt_processes(*, prune_dead: bool = False) -> dict[str, Any]:
             found.append({
                 "pid": int(process.info["pid"]),
                 "create_time": process.info.get("create_time"),
-                "port": port,
+                "port": port or (managed_map.get(int(process.info["pid"])) or {}).get("port"),
                 "managed": int(process.info["pid"]) in managed_pids,
                 "record": managed_map.get(int(process.info["pid"])),
             })
@@ -334,16 +341,17 @@ def enforce_target(target: Any) -> None:
         if not is_managed(pid=int(value)):
             raise BackendCommandError(
                 "refusing to attach to AEDT PID %s: it was not launched by this guard. "
-                "Launch through the guard; attaching to a session you started requires an "
-                "explicit human operator decision in the guard configuration." % value
+                "For a user-selected window, pass its guard_status create_time to "
+                "adopt_aedt_session(pid=..., expected_create_time=...) for operator confirmation. "
+                "Do not close or restart the window." % value
             )
         return
     if kind == "port":
         if not is_managed(port=int(value)):
             raise BackendCommandError(
                 "refusing to attach to gRPC port %s: no guard-launched AEDT session owns that port. "
-                "Launch through the guard; attaching to a session you started requires an "
-                "explicit human operator decision in the guard configuration." % value
+                "Use guard_status and adopt_aedt_session with the selected PID and create_time "
+                "for operator confirmation." % value
             )
         return
     raise BackendCommandError("unsupported AEDT target: %r" % (target,))

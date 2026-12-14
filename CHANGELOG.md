@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.8.3 - 2026-12-14
+
+- Adopt an existing AEDT window after the operator confirms the selected PID
+  in Windows. Check process start time, account, login session, installation
+  and desktop version. Keep unmanaged windows protected by default.
+- Read reports from the active design and export CSV or JPG without reopening
+  the project. Support the running COM object registered by AEDT 2023 R1,
+  including windows with no explicit gRPC port.
+- Refuse adoption during a known solve. Restrict COM-only windows and sessions
+  with unknown solver state to inspection. Guarded operations require a verified
+  idle gRPC endpoint and retain the existing approval rules.
+- Share the grant across clients using the same state directory and Windows
+  user session. Revoke it without closing the project or desktop. Older brokers
+  cannot treat an adopted window as a launch they own.
+
 ## 1.8.2 - 2026-12-12
 
 - Export saved complex HFSS fields and batches of CAD, configuration, reports,

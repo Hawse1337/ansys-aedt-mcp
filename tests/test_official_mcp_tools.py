@@ -76,6 +76,9 @@ class OfficialMcpToolTests(unittest.IsolatedAsyncioTestCase):
             "check_aedt_status",
             "clear_aedt",
             "connect_to_aedt",
+            "adopt_aedt_session",
+            "release_adopted_session",
+            "read_existing_report",
             "create_design",
             "disconnect_from_aedt",
             "export_config",
@@ -103,7 +106,7 @@ class OfficialMcpToolTests(unittest.IsolatedAsyncioTestCase):
         registered = {tool.name for tool in await mcp_server.mcp.list_tools()}
 
         self.assertTrue(expected.issubset(registered))
-        self.assertEqual(len(registered), 71)
+        self.assertEqual(len(registered), 74)
 
     async def test_targeted_status_and_connect_use_explicit_target(self):
         status = await mcp_server.check_aedt_status(pid=101)

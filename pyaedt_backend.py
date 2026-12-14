@@ -239,7 +239,7 @@ def _pid_launch_hints(pid: int) -> tuple[int | None, bool]:
 @contextmanager
 def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
                          verified_owner: tuple[int, float] | None = None,
-                         grpc_port_hint: int | None = None):
+                         grpc_port_hint: int | None = None, borrowed: bool = False):
     """Block the audited vendor fallback paths for this one Desktop constructor.
 
     PyAEDT 1.10 can set new_desktop=True when its own session discovery misses a
@@ -249,10 +249,18 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
     """
     cls = module.Desktop
     names = ("_validate_port", "_Desktop__initialize", "_Desktop__dispatch_win32", "_Desktop__run_student", "check_starting_mode")
+    if borrowed:
+        names += ("_Desktop__init_desktop",)
     if not callable(getattr(module, "launch_aedt", None)) or any(not callable(getattr(cls, name, None)) for name in names):
         raise BackendCommandError("PyAEDT Desktop layout differs from the audited attach-only implementation")
     old = {name: getattr(cls, name) for name in names}
     old_launch = module.launch_aedt
+
+    def initialize_without_restore(desktop: Any):
+        # PyAEDT 1.10.0 normally calls RestoreWindow here, stealing the user's focus.
+        desktop.pyaedt_version = _AUDITED_PYAEDT_VERSION
+        desktop.aedt_version_id = desktop.odesktop.GetVersion()[0:6]
+        desktop.aedt_install_dir = desktop.odesktop.GetExeDir()
 
     def refuse_launch(*args: Any, **options: Any):
         raise BackendCommandError("PyAEDT attempted a fallback launch; attach-only protection refused it")
@@ -282,6 +290,8 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
             actual_owner = _existing_target_owner({"new_desktop": False, "aedt_process_id": verified_owner[0]})
             if actual_owner != verified_owner:
                 raise BackendCommandError("AEDT process identity changed before the attach handshake")
+            if borrowed and _existing_target_owner({"new_desktop": False, "port": desktop.port}) != verified_owner:
+                raise BackendCommandError("The selected AEDT listener changed before the attach handshake")
         else:
             _existing_target_owner({"new_desktop": False, "port": desktop.port})
         return desktop.port
@@ -306,6 +316,8 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
 
     try:
         module.launch_aedt = refuse_launch
+        if borrowed:
+            cls._Desktop__init_desktop = initialize_without_restore
         cls._validate_port = validate_port
         cls.check_starting_mode = check_starting_mode
         cls._Desktop__initialize = initialize
@@ -318,7 +330,7 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
             setattr(cls, name, method)
 
 
-def _default_desktop_factory(**kwargs: Any) -> Any:
+def _default_desktop_factory(*, _adopt_owner=None, **kwargs: Any) -> Any:
     # Environment variables silently override explicit targets in PyAEDT.
     for name in ("PYAEDT_PROCESS_ID", "PYAEDT_DESKTOP_PORT"):
         if os.environ.get(name) not in (None, "", "0"):
@@ -331,6 +343,8 @@ def _default_desktop_factory(**kwargs: Any) -> Any:
         raise BackendCommandError("PYAEDT_DESKTOP_VERSION conflicts with the explicit AEDT version")
     with _ATTACH_LOCK:
         expected_pid, expected_started = _existing_target_owner(kwargs)
+        if _adopt_owner is not None and _adopt_owner != (expected_pid, expected_started):
+            raise BackendCommandError("The selected window no longer owns that port")
         configured_port, actual_non_graphical = _pid_launch_hints(expected_pid)
         expected_port = kwargs.get("port") or configured_port
         if kwargs.get("port") and configured_port is not None and kwargs["port"] != configured_port:
@@ -365,7 +379,8 @@ def _default_desktop_factory(**kwargs: Any) -> Any:
         settings = module.settings
         if settings.remote_rpc_session or settings.use_lsf_scheduler:
             raise BackendCommandError("remote/LSF settings are incompatible with this local attach-only broker")
-        with _attach_only_desktop(module, kwargs, verified_owner=(expected_pid, expected_started), grpc_port_hint=expected_port):
+        with _attach_only_desktop(module, kwargs, verified_owner=(expected_pid, expected_started),
+                                  grpc_port_hint=expected_port, borrowed=_adopt_owner is not None):
             desktop = module.Desktop(**vendor_kwargs)
         if getattr(desktop, "aedt_process_id", None) != expected_pid:
             raise BackendCommandError("PyAEDT returned a different AEDT PID; no project operation was performed")
@@ -516,6 +531,8 @@ class PyAedtBackend:
         self._version = version or os.environ.get("AEDT_VERSION", "2026.1")
         self._desktop: Any = None
         self._bound_target: AedtTarget | None = None
+        self._adopted = None
+        self._borrowed_native = None
         self._apps: dict[tuple[str, str, str | None], Any] = {}
         self._project_paths: dict[str, str] = {}
         self._lock = threading.RLock()
@@ -527,7 +544,63 @@ class PyAedtBackend:
         arguments: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         with self._lock:
+            if self._real_aedt:
+                try:
+                    result = self._existing_window(target, command, arguments or {})
+                except ValueError as exc:
+                    raise BackendCommandError(str(exc)) from exc
+                if result is not None:
+                    return result
             return self._execute(target, command, arguments)
+
+    def _existing_window(self, target, command, arguments):
+        from aedt_guard import adoption
+
+        adopting = command == "adopt_aedt_session"
+        # A different client may have revoked the grant. Dropping this
+        # broker's own handle must still work without reconnecting to AEDT.
+        if self._adopted is not None and not self._target_matches(target):
+            raise ValueError("This broker is bound to another AEDT window")
+        if command == "disconnect_from_aedt" and self._adopted is not None:
+            return self._disconnect_borrowed(arguments)
+        if adopting and self._adopted is not None:
+            record = adoption.active(target)
+            if self._adopted != record:
+                self.release()
+        else:
+            record = adoption.active(target, previous=self._adopted)
+        if adopting:
+            if target.kind != "pid":
+                raise ValueError("Select the window by its PID")
+            if record and (arguments.get("expected_create_time") != record["create_time"]
+                           or arguments.get("grpc_port") not in (None, record["port"])):
+                raise ValueError("The selected process or port has changed. Refresh guard_status")
+        if record or adopting:
+            if command == "disconnect_from_aedt":
+                return self._disconnect_borrowed(arguments)
+            if self._adopted is None:
+                if self._desktop is not None:
+                    raise ValueError("This broker is already connected. Do not adopt a managed launch")
+                record, desktop, native, busy = adoption.open_window(
+                    target, arguments, self._version, record, self._desktop_factory)
+                self._adopted, self._desktop, self._borrowed_native = record, desktop, native
+                self._bound_target = AedtTarget("pid", record["pid"])
+                if adopting:
+                    return {**adoption.status(record, busy), "connected": True, "aedt_version": self._version}
+            return adoption.dispatch(self._adopted, self._borrowed_native, target, command, arguments)
+        if command == "read_existing_report":
+            from aedt_guard.existing_desktop import read_existing
+            desktop = self._desktop_for(target)
+            return read_existing(desktop.odesktop, pid=desktop.aedt_process_id, port=desktop.port,
+                                 version=desktop.aedt_version_id, target=target, command=command,
+                                 arguments=arguments)
+        return None
+
+    def _disconnect_borrowed(self, arguments):
+        if arguments.get("close_desktop") or arguments.get("close_projects"):
+            raise ValueError("The user owns this window. Disconnect without closing it or its projects")
+        return {"disconnected": self._adopted is not None and self.release(),
+                "closed_desktop": False, "closed_projects": False, "forced_termination": False}
 
     def _execute(
         self,
@@ -599,8 +672,12 @@ class PyAedtBackend:
 
     def release(self) -> bool:
         with self._lock:
+            borrowed = self._adopted is not None
+            self._adopted = self._borrowed_native = None
+            self._bound_target = None
+            self._project_paths.clear()
             if self._desktop is None:
-                return False
+                return borrowed
             desktop = self._desktop
             self._apps.clear()
             self._official.clear_local_state()
@@ -611,13 +688,15 @@ class PyAedtBackend:
     @property
     def session_pid(self) -> int | None:
         with self._lock:
-            if self._desktop is None:
+            if self._desktop is None or self._adopted is not None:
                 return None
             pid = getattr(self._desktop, "aedt_process_id", None)
             return pid if type(pid) is int and pid > 0 else None
 
     def close_for_user_request(self) -> bool:
         with self._lock:
+            if self._adopted is not None:
+                return self.release()
             if self._desktop is None:
                 return False
             desktop = self._desktop

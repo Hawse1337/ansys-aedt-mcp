@@ -97,8 +97,13 @@ Validate before analyze_design. API acceptance, cached properties, existing
 results, and desktop idle state are not proof of latest-solve completion.
 
 GUARD POLICY (fail closed):
-- If these tools refuse an unmanaged session or disabled arbitrary code, STOP. Do not launch
-  ansysedt.exe, import PyAEDT, edit .aedt files, or work around the refusal.
+- For a user-selected, already-open AEDT window, check guard_status. If unmanaged, offer
+  adopt_aedt_session(pid, expected_create_time=scan entry's create_time). The operator
+  confirms the exact PID in Windows. Never choose an arbitrary window or restart it.
+  If refused or busy, stop. Do not bypass the guard or change its settings.
+- Use read_existing_report to list or export plots on the current design without
+  reopening a project or solving. A read_only adoption cannot change a model.
+- Do not launch ansysedt.exe, import PyAEDT, edit .aedt files, or work around a refusal.
 - Never set AEDT_MCP_ALLOW_UNMANAGED, AEDT_ALLOW_UNGUARDED, AEDT_MCP_ALLOW_ARBITRARY_CODE,
   AEDT_GUARD_ALLOW_CREATE, AEDT_GUARD_ATTACH_OPEN or AEDT_GUARD_SEARCH_DIRS yourself; those
   are human operator decisions in the client configuration, not autonomous defaults.
@@ -387,7 +392,7 @@ async def check_aedt_status(
 
 @mcp.tool()
 async def guard_status() -> dict[str, Any]:
-    """Report guard-launched AEDT sessions and flag unmanaged AEDT processes."""
+    """Report managed windows and the PID/create_time required for explicit adoption."""
     if mcp.operator_debug:
         from aedt_debug_mode import debug_mode_enabled, debug_workspace
 
@@ -448,6 +453,12 @@ async def guard_status() -> dict[str, Any]:
             managed_sessions.list_managed, prune_dead=False
         ),
         "scan": scan,
+        "existing_window": {
+            "tool": "adopt_aedt_session", "requires_operator_confirmation": True,
+            "instructions": "Use the user-selected unmanaged PID and its create_time as "
+                            "expected_create_time. Keep the existing window open. "
+                            "Use read_existing_report for its current plots.",
+        },
         "audit": _audit_health(),
         "state_dir": str(managed_sessions.state_dir()),
         "builders": builders,
@@ -528,6 +539,73 @@ async def launch_aedt(
 
 
 @mcp.tool()
+async def adopt_aedt_session(
+    pid: int, expected_create_time: float, grpc_port: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Request Windows confirmation for one user-selected, idle, existing AEDT window.
+
+    Copy the exact PID and create_time from guard_status. Do not launch or restart
+    AEDT. A port hint is only needed for ambiguous local listeners. The grant
+    belongs to this user and exact process until release_adopted_session or exit.
+    For read_only use read_existing_report, screenshot or project queries.
+    """
+    if mcp.operator_debug:
+        raise ValueError("Debug sessions cannot adopt existing windows")
+    return await _worker_call(
+        "adopt_aedt_session", pid=pid, port=None,
+        arguments={"expected_create_time": expected_create_time, "grpc_port": grpc_port},
+        timeout=timeout, detail="Operator confirmation required for existing window",
+    )
+
+
+@mcp.tool()
+async def release_adopted_session(pid: int, expected_create_time: float) -> dict[str, Any]:
+    """End a window grant without closing AEDT, its projects or stopping a solver."""
+    from aedt_guard.adoption import forget
+
+    if mcp.operator_debug:
+        raise ValueError("Debug sessions cannot release adopted windows")
+    target = _target(pid, None)
+    args = {"expected_create_time": expected_create_time}
+    try:
+        released = await asyncio.to_thread(forget, pid, expected_create_time)
+    except Exception as exc:
+        _audit_worker_call("release_adopted_session", pid=pid, port=None, arguments=args,
+                           outcome="refused", detail=str(exc))
+        raise
+    _audit_worker_call("release_adopted_session", pid=pid, port=None, arguments=args,
+                       outcome="allowed", detail=f"released={released}")
+    result = {"released": released, "pid": pid, "closed_desktop": False}
+    if released:
+        try:
+            await worker_client.release_async(target)
+        except Exception as exc:
+            result["broker_release_warning"] = str(exc)[:300]
+    return result
+
+
+@mcp.tool()
+async def read_existing_report(
+    project_name: str | None = None, design_name: str | None = None,
+    report_name: str | None = None, output_dir: str | None = None,
+    format: Literal["csv", "jpg"] = "csv", pid: int | None = None, port: int | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """List existing reports in the current design, or export one by name to CSV or JPG.
+
+    Use a new absolute output directory for export. Never opens another project,
+    activates another design, creates reports, saves the project or solves.
+    """
+    _reject_guard_state_path(output_dir, "report output")
+    return await _worker_call(
+        "read_existing_report", pid=pid, port=port, timeout=timeout,
+        arguments={"project_name": project_name, "design_name": design_name,
+                   "report_name": report_name, "output_dir": output_dir, "format": format},
+    )
+
+
+@mcp.tool()
 async def connect_to_aedt(
     pid: int | None = None,
     port: int | None = None,
@@ -538,7 +616,7 @@ async def connect_to_aedt(
     design_name: str | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Connect a broker to one explicit local AEDT PID or gRPC port."""
+    """Connect to a managed PID or port. For a manual window use adopt_aedt_session first."""
     if machine.lower() not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError(
             "this explicit-target AEDT MCP currently supports local sessions only"
@@ -2096,15 +2174,18 @@ async def export_report_image(
     _reject_guard_state_path(output_dir, "report image output")
     if (pid is None) == (port is None):
         raise ValueError("report image export needs exactly one explicit AEDT pid or grpc port")
-    opened = await _worker_call(
-        "open_project",
-        pid=pid,
-        port=port,
-        arguments={"project_path": project_path, "design_name": design_name},
-        timeout=timeout if timeout is not None else 600.0,
-    )
-    if not isinstance(opened, dict) or opened.get("opened") is False:
-        return {"exported": False, "open_result": opened}
+    from aedt_guard.adoption import active
+    borrowed = await asyncio.to_thread(active, _target(pid, port))
+    if not borrowed:
+        opened = await _worker_call(
+            "open_project",
+            pid=pid,
+            port=port,
+            arguments={"project_path": project_path, "design_name": design_name},
+            timeout=timeout if timeout is not None else 600.0,
+        )
+        if not isinstance(opened, dict) or opened.get("opened") is False:
+            return {"exported": False, "open_result": opened}
     result = await _worker_call(
         "export_report_image",
         pid=pid,

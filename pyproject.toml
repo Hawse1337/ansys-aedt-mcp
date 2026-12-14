@@ -1,6 +1,6 @@
 [project]
 name = "ansys-aedt-mcp"
-version = "1.8.2"
+version = "1.8.3"
 description = "PyAEDT-backed MCP server for Ansys Electronics Desktop"
 requires-python = ">=3.10"
 dependencies = [
@@ -8,6 +8,7 @@ dependencies = [
     "pydantic>=2,<3",
     "pyaedt==1.10.0",
     "psutil>=5.9,<8",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

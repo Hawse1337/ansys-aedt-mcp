@@ -2,7 +2,9 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
-## 1.8.2 导出与审批
+**1.8.3 新增[接管已打开的 AEDT 窗口](#接管已打开的-aedt-窗口)**。配合 Aster 2.0.2，确认目标窗口后即可读取当前设计的报告，无需关闭工程。
+
+## 导出与审批
 
 读取已有结果时，直接调用下列工具即可，无需登记 Builder、开启低风险自动审批或启用调试模式。
 
@@ -18,17 +20,30 @@
 
 本版还支持 AEDT 2023 R1 的阻塞式 HFSS 求解与可选串行扫频。独立的[调试模式](docs/CLIENTS.md)按用户开启，关闭时不会中断已提交的求解。
 
+## 接管已打开的 AEDT 窗口
+
+保留当前窗口和工程，在常规 MCP 连接中操作。接管只针对用户选定的窗口，无需打开调试模式。
+
+1. 调用 `guard_status`。如果目标已登记，按 PID 连接。如果在 `scan.unmanaged` 中找到目标，复制该行的 `pid` 和完整的 `create_time`。
+2. 调用 `adopt_aedt_session(pid=所选PID, expected_create_time=原始创建时间)`。用户在 Windows 弹窗核对 PID，确认窗口空闲后再同意。取消、正在求解或身份核验失败时，停止操作并保留窗口。
+3. 成功后调用 `read_existing_report(pid=所选PID)` 列出当前设计已有的报告。要导出指定报告，再传入准确的 `report_name`、全新输出目录的绝对路径 `output_dir` 和 `format="csv"` 或 `format="jpg"`。读取过程不切换设计、不保存工程、不发起求解。
+4. 调用 `release_adopted_session(pid=所选PID, expected_create_time=原始创建时间)` 解除授权。窗口和工程保持打开，已有求解继续运行。
+
+接管返回 `access=read_only` 时，只可查询工程、读取已有报告等。通过 gRPC 核验且确认空闲的窗口可返回 `access=guarded`，仍须遵守原有建模和求解审批规则。共用同一守卫状态目录的同一 Windows 用户会话可复用授权，直到解除接管或该 AEDT 进程退出。
+
+配套 Aster 支持 `aster session list`、`aster session adopt --pid <PID>` 和 `aster session release --pid <PID>`。请把 `<PID>` 替换为用户选中的进程号。
+
 ## 架构
 
 ```text
 Codex -> FastMCP stdio server -> 外部 PyAEDT broker -> 明确的 AEDT PID 或 gRPC port
 ```
 
-AEDT 内部不运行 MCP 脚本、socket server、扩展或后台线程。MCP 会为每个明确目标建立一个外部 broker，并在多次命令之间复用同一条 PyAEDT 连接。只有调用 `release_connection`、MCP 退出或 broker 的 stdin 关闭时，broker 才执行 `release_desktop(close_projects=False, close_on_exit=False)`。
+AEDT 内部不运行 MCP 脚本、socket server、扩展或后台线程。MCP 为每个明确目标建立一个外部 broker。使用 gRPC 时，broker 复用 PyAEDT 连接，分离时调用 `release_desktop(close_projects=False, close_on_exit=False)`。没有 gRPC 的窗口可通过已注册的 Windows COM 对象只读访问。
 
 AEDT 2026 R1 的 gRPC 会话要求客户端持续存在；如果每条命令后都结束 PyAEDT 客户端，对应 gRPC 监听也会消失。外部 broker 既避免每次工具调用重建 AEDT，也不会在 AEDT 内留下 Toolkit/Automation 脚本状态。
 
-在 Windows 上，broker 只监视它所连接的目标 AEDT 进程。如果出现 busy 弹窗，或主窗口从可见变为关闭，broker 会把它视为用户明确发出的关闭请求，通过现有 PyAEDT 会话调用 AEDT `QuitApplication()`，随后退出 broker，避免留下无窗口的 AEDT 进程。
+在 Windows 上，接管用户窗口时禁用关闭监视器。由守卫启动的窗口仍由对应的 broker 监视。如果出现 busy 弹窗，或主窗口从可见变为关闭，broker 会把它视为用户明确发出的关闭请求，通过现有 PyAEDT 会话调用 AEDT `QuitApplication()`，随后退出 broker，避免留下无窗口的 AEDT 进程。
 
 ## 安装
 
@@ -51,7 +66,7 @@ py -3.10 -m venv .venv
 系统没有隐式默认 AEDT 会话。
 
 1. 调用 `check_aedt_installed` 和 `check_aedt_status`。
-2. 调用 `list_aedt_sessions`、`connect_to_aedt` 或 `launch_aedt`。
+2. 用 `guard_status` 查看登记状态，按需连接已登记目标、接管已有窗口或启动新会话。
 3. 明确选择一个 PID 或一个 gRPC port。
 4. 每个目标工具必须且只能传入 `pid` 或 `port` 之一。
 
@@ -59,14 +74,14 @@ py -3.10 -m venv .venv
 
 ## 生命周期
 
-- `connect_to_aedt` 或 `check_aedt_connection` 在首次使用时创建 broker，并执行真实 PyAEDT 探测。
+- `connect_to_aedt` 或 `check_aedt_connection` 在首次使用时创建 broker，并探测选定窗口的连接状态。
 - 工程和仿真工具复用该 broker。
-- `disconnect_from_aedt` 要求明确选择是否关闭 AEDT；`release_connection` 始终保留 AEDT 窗口。
+- `disconnect_from_aedt` 可选择关闭守卫启动的窗口。`release_connection` 始终保留窗口，接管授权仍有效。
 - MCP 正常退出或 broker stdin 关闭时也会释放全部连接。
-- 直接关闭 AEDT 窗口会触发 `QuitApplication()`，并结束该目标的 broker。
+- 直接关闭受监视的守卫启动窗口会触发 `QuitApplication()`，并结束该目标的 broker。
 - broker 超时只会结束 broker，不会强制结束 AEDT。
 
-通过 MCP 启动的会话优先使用 `launch_aedt` 返回的 port。用户手动打开的 AEDT 应从 `list_aedt_sessions` 中选择 PID。
+通过 MCP 启动的会话优先使用 `launch_aedt` 返回的 port。用户手动打开的窗口请按上文的接管流程处理。
 
 ## 工具
 

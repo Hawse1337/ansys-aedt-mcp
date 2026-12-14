@@ -8,6 +8,29 @@ Core rule for every client:
 > If the guard MCP tools are not visible in the session, stop. Do not launch `ansysedt.exe`, do not
 > import PyAEDT, do not edit `.aedt` files. Ask the user to connect the guard.
 
+## Existing windows
+
+With either client, keep `managed_only` enabled and use the regular guard connection.
+In `guard_status`, find the exact PID the user selected. If registered, connect by PID.
+For a row in `scan.unmanaged`, pass its PID and full creation timestamp to
+`adopt_aedt_session(pid=..., expected_create_time=...)`. Only the local Windows operator
+may confirm. If needed, supply a verified `grpc_port` for this PID. Never try successive
+ports, another desktop or a new launch after a refusal.
+
+Check the returned `access`. For `read_only`, query the active project or call
+`read_existing_report(pid=...)` to list reports. Supply an exact `report_name`, a new
+absolute `output_dir` and `format="csv"` or `format="jpg"` to export one. For `guarded`,
+normal builder and solve checks still apply. Keep the user's projects open.
+
+`release_connection` detaches the broker. To revoke access across workers sharing the same
+state directory in this Windows user session, call
+`release_adopted_session(pid=..., expected_create_time=...)` with the original values.
+Revocation leaves AEDT open and does not interrupt an ongoing solve.
+
+If using Aster with the same guard, use `aster session list`, `aster session adopt --pid <PID>`
+and `aster session release --pid <PID>`. Add `--expected-create-time <create_time>` to pin
+the process from an earlier listing. Replace the placeholders with values from that row.
+
 ## DeepSeek Harness (DSH)
 
 Install the guard as an MCP bundle (configuration-only). A ready bundle lives in
@@ -20,6 +43,9 @@ After installation and a new session, these tools appear:
 mcp__aedt__check_aedt_installed
 mcp__aedt__list_aedt_sessions
 mcp__aedt__guard_status
+mcp__aedt__adopt_aedt_session
+mcp__aedt__read_existing_report
+mcp__aedt__release_adopted_session
 mcp__aedt__launch_aedt
 mcp__aedt__connect_to_aedt
 mcp__aedt__run_python_code   (refused by default; operator opt-in only)
@@ -38,9 +64,9 @@ dedicated tools instead.
 Verification:
 
 1. `mcp__aedt__check_aedt_installed` → AEDT/PyAEDT present.
-2. `mcp__aedt__guard_status` → inspect `scan.enforcement == "managed_only"`; report (do not use)
-   any entries in `scan.unmanaged`. The list is empty only when no AEDT is open.
-3. `mcp__aedt__launch_aedt` → returns `managed: true`; `guard_status` lists it under
+2. Check `scan.enforcement == "managed_only"` in `mcp__aedt__guard_status` and report
+   any entries in `scan.unmanaged`. See [Existing windows](#existing-windows) to use one.
+3. For a new desktop, `mcp__aedt__launch_aedt` returns `managed: true`. Check its entry in
    `managed_sessions` and `scan.managed`.
 
 Add the fail-closed rule to the agent instructions/skill (for example in an `AGENTS.md` or an AEDT
@@ -49,7 +75,8 @@ skill body):
 ```text
 AEDT GUARD IS MANDATORY
 - If mcp__aedt__* tools are missing, STOP. Do not run ansysedt.exe, PyAEDT, or edit .aedt files.
-- Only attach through the guard; the guard refuses unmanaged sessions.
+- Attach only through the guard. Use adopt_aedt_session for a user-selected idle window
+  and wait for the operator's Windows confirmation. Stop on refusal.
 - Never set AEDT_MCP_ALLOW_UNMANAGED, AEDT_ALLOW_UNGUARDED, AEDT_MCP_ALLOW_ARBITRARY_CODE,
   AEDT_GUARD_ALLOW_CREATE, AEDT_GUARD_ATTACH_OPEN or AEDT_GUARD_SEARCH_DIRS. These are human
   operator decisions in the client configuration; an autonomous run must stop instead.
@@ -88,6 +115,8 @@ Put the same fail-closed rule in the project's `AGENTS.md` so the Codex agent se
   AEDT_GUARD_ALLOW_CREATE, AEDT_GUARD_ATTACH_OPEN or AEDT_GUARD_SEARCH_DIRS yourself; the human
   operator sets those in the client configuration and restarts the MCP connection.
 - Call `guard_status` before a measured run and report unmanaged sessions.
+- For a user-selected idle window, request `adopt_aedt_session` and wait for the operator
+  to approve on Windows. Stop on refusal. Never close the user's desktop.
 ```
 
 Approval posture: Codex `approval_policy`/`sandbox_mode` govern shell execution, not MCP tool calls.

@@ -26,12 +26,27 @@ security boundary it is not.
 |---|---|
 | managed-session registry | every AEDT launched through the guard is recorded (PID, process create time, gRPC port, launch source, verified flag) in a state file; the file is user-writable, so treat it as an integrity/visibility control, not a security boundary |
 | managed-only attach | `connect_to_aedt` / PyAEDT attach through the guard refuses PIDs/ports that are not in the registry; escape hatch `AEDT_MCP_ALLOW_UNMANAGED=1` is an explicit human opt-in |
+| existing Windows desktop | `adopt_aedt_session` requests local operator confirmation for one visible window in the same Windows account and login session. It verifies PID, exact creation time, executable, live AEDT version and any gRPC listener ownership before registration. |
 | unmanaged detection | `guard_status` classifies every live `ansysedt.exe` as managed or unmanaged and reports the enforcement mode |
 | command audit | MCP worker calls append a JSONL line (command, target, allow/refuse, argument hash) to `<state>/guard_audit.jsonl`; this is best-effort, excludes launch readiness, and is user-writable |
 | arbitrary code off by default | `run_python_code` / `run_python_script` are refused unless `AEDT_MCP_ALLOW_ARBITRARY_CODE=1` is set by the operator; they can otherwise forge managed records or attach directly |
 | analysis enforcement (pre-existing) | when `AEDT_GUARD_ENFORCE=1`, analysis submissions need a valid run token; `AEDT_ALLOW_UNGUARDED=1` records an escape-hatch bypass |
 
 State location: `%LOCALAPPDATA%\ansys-aedt-mcp` (override with `AEDT_MCP_STATE_DIR`).
+
+## Operator-owned windows
+
+An `operator.adopted` registration is shared by workers using the same state directory
+in the same Windows user session. Each new command checks the grant. A known running solve
+prevents adoption. A COM-only connection or uncertain solver status restricts access to
+read-only operations, including export of existing reports to a new directory. A verified
+idle gRPC connection can use guarded tools. The normal builder and analysis policies apply.
+
+The guard disables the close watcher and rejects requests to close user projects, abort
+analysis or execute arbitrary scripts on the adopted window. Disconnecting leaves the grant
+in place until `release_adopted_session` or process exit. Revocation prevents further use
+of that grant. It cannot cancel an operation already underway. Only adopt an idle window
+you intend to share, and release it before resuming interactive work.
 
 ## Residual risks (known, accepted or mitigated outside the guard)
 

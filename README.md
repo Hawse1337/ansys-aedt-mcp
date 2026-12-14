@@ -18,7 +18,7 @@ This module lets MCP clients such as Codex and DeepSeek Harness control Ansys El
 client (DeepSeek Harness, Codex, or your own agent) and AEDT, and adds a lifecycle/evidence layer on
 top of the official [PyAEDT-MCP](https://github.com/ansys/pyaedt-mcp):
 
-- managed AEDT sessions (the guard records what it launched and refuses unmanaged attach);
+- managed AEDT sessions (guard launches and individually confirmed existing windows);
 - unmanaged-session detection (`guard_status`);
 - arbitrary broker code off by default;
 - run-token-scoped solves and guarded-run audit;
@@ -48,11 +48,34 @@ Then connect an MCP client to `.\mcp_server.py` (stdio). See
 4. connect_to_aedt(port=...) / guarded tools # only this session is served
 ```
 
+## Use an existing Windows desktop
+
+Keep the AEDT window open. On the regular guard connection, call `guard_status` and identify
+the user-selected PID. If it appears in `scan.unmanaged`, use the exact `create_time` from
+that row, without rounding. The operator checks the PID in the Windows prompt and confirms
+only when the window is idle.
+
+```python
+# MCP calls using the selected guard_status row
+adopt_aedt_session(pid=row["pid"], expected_create_time=row["create_time"])
+read_existing_report(pid=row["pid"])  # list plots in the active design
+# Optional export. Use an exact name from the list and a new absolute directory.
+read_existing_report(pid=row["pid"], report_name="Gain", format="jpg", output_dir=r"D:\exports\gain-01")
+release_adopted_session(pid=row["pid"], expected_create_time=row["create_time"])
+```
+
+Wait for successful adoption before reading. If the prompt is cancelled, the solver is busy
+or the target cannot be verified, stop and leave the window open. `access=read_only` allows
+existing reports (CSV or JPG) and project queries. Verified idle gRPC windows can return
+`access=guarded` under the usual project, builder and solve rules. Report reads leave the
+active design and project unchanged. [Client instructions](docs/CLIENTS.md#existing-windows)
+cover grant lifetime and Aster commands.
+
 ## Security controls at a glance
 
 | control | behaviour |
 |---|---|
-| managed-only attach | guard-launched AEDT is recorded (PID, create time, port, verified); unmanaged sessions are refused |
+| managed-only attach | the guard accepts registered launches and operator-confirmed windows and refuses unregistered targets |
 | unmanaged detection | `guard_status` lists every live `ansysedt.exe` as managed/unmanaged and reports `scan.enforcement` |
 | arbitrary code | `run_python_code` / `run_python_script` refused at MCP and worker layers unless a human operator enables them |
 | approved builders | `run_approved_builder` executes an operator-allowlisted builder (script hash + typed params + output roots) so agents can run repeated campaigns autonomously without per-run code opt-in |
@@ -324,10 +347,10 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.2)
+## Enforcement boundary (v1.8.3)
 
-Guard-launched AEDT sessions are recorded and only those sessions can be attached through
-the guard. `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
+The registry includes guard launches and existing windows confirmed by their operator.
+`guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
 MCP worker call is appended to a best-effort audit log. This turns a silent bypass into a visible,
 refused action:
 
@@ -348,11 +371,11 @@ The guard is still **not an OS sandbox**: a same-user shell can launch AEDT dire
 Codex -> FastMCP stdio server -> external PyAEDT broker -> explicit AEDT PID or gRPC port
 ```
 
-No MCP script, socket server, extension, or background thread runs inside AEDT. The MCP server creates one external broker for each selected target and reuses that PyAEDT connection across commands. The broker calls `release_desktop(close_projects=False, close_on_exit=False)` only when `release_connection` is called, the MCP process exits, or its stdin closes.
+No MCP script, socket server, extension, or background thread runs inside AEDT. Each selected target has an external broker. The broker reuses a PyAEDT connection for gRPC or a registered Windows COM object for a read-only desktop without gRPC. Detaching from gRPC uses `release_desktop(close_projects=False, close_on_exit=False)`.
 
 This lifecycle is required for AEDT 2026 R1 gRPC sessions: ending the PyAEDT client after every command also ends that session's gRPC listener. Keeping the connection in an external broker avoids rebuilding AEDT for each tool call without leaving Toolkit/Automation code running in AEDT.
 
-On Windows, the broker watches only its target AEDT process. If the AEDT busy dialog appears, or the main window changes from visible to closed, the broker interprets that as an explicit user close request and calls AEDT `QuitApplication()` through the existing PyAEDT session. The broker then exits. This prevents a connected broker from leaving a hidden AEDT process behind.
+On Windows, the close watcher is disabled for operator-adopted windows. For a guard launch, the broker watches only its target AEDT process. If the AEDT busy dialog appears, or the main window changes from visible to closed, the broker interprets that as an explicit user close request and calls AEDT `QuitApplication()` through the existing PyAEDT session. The broker then exits. This prevents a connected broker from leaving a hidden AEDT process behind.
 
 ## Install
 
@@ -375,7 +398,7 @@ Use `examples/mcp_config.example.json` and replace `<repo>` with this directory'
 There is no implicit AEDT session.
 
 1. Call `check_aedt_installed` and `check_aedt_status`.
-2. Call `list_aedt_sessions`, `connect_to_aedt`, or `launch_aedt`.
+2. Check `guard_status`. Use `connect_to_aedt` for a registered target, `adopt_aedt_session` for a user-selected window, or `launch_aedt` for a new session.
 3. Choose one PID or one gRPC port.
 4. Pass exactly one of `pid` or `port` to every targeted tool.
 
@@ -383,14 +406,14 @@ The server never chooses the newest or foreground AEDT window. A successful prob
 
 ## Lifecycle
 
-- `connect_to_aedt` or `check_aedt_connection` creates the broker on first use and performs a real PyAEDT probe.
+- `connect_to_aedt` or `check_aedt_connection` opens the broker on first use and probes the selected desktop.
 - Project and analysis tools reuse that broker.
-- `disconnect_from_aedt` explicitly chooses whether AEDT stays open; `release_connection` always keeps it open.
+- `disconnect_from_aedt` can close a guard launch. `release_connection` always keeps AEDT open.
 - MCP shutdown and broker stdin EOF also release all connections.
-- Closing the AEDT window triggers `QuitApplication()` and terminates that target's broker.
-- A timed-out broker is terminated; the AEDT process is never force-terminated.
+- Closing a watched guard-launched window triggers `QuitApplication()` and terminates that target's broker.
+- A timeout terminates the broker and leaves the AEDT process running.
 
-For an MCP-launched session, use the PID/port returned by `launch_aedt`. A user-opened AEDT window is **unmanaged** and refused by default; attaching to it needs an explicit human operator decision (see `docs/THREAT_MODEL.md`).
+For an MCP-launched session, use the PID/port returned by `launch_aedt`. For a user-opened window, [request explicit adoption](#use-an-existing-windows-desktop) and revoke it with `release_adopted_session`.
 
 ## Tools
 

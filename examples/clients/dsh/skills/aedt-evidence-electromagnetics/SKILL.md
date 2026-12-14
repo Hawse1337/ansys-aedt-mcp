@@ -11,8 +11,8 @@ AEDT 操作**只能**通过 guard MCP 工具（本会话中名称为 `mcp__aedt_
 **停止并报告用户**，不得改用直连方式：
 
 - 会话里看不到 `mcp__aedt__*` / `ansys-aedt-mcp` 工具；
-- `connect_to_aedt` 返回 "unmanaged" / "not launched by this guard" 或类似拒绝；
-- `guard_status` 出现 `unmanaged` 会话而任务要求使用它。
+- 目标未登记且用户尚未指明要接管哪个窗口，或缺少接管工具；
+- 用户取消确认、窗口正在求解、目标身份核验失败或接管被拒绝。
 
 禁止事项（违反即视为绕过守卫）：
 
@@ -25,9 +25,10 @@ AEDT 操作**只能**通过 guard MCP 工具（本会话中名称为 `mcp__aedt_
 
 1. `mcp__aedt__check_aedt_installed`
 2. `mcp__aedt__guard_status` — 记录 managed/unmanaged 状态
-3. `mcp__aedt__launch_aedt(non_graphical=True, confirm_new_session=True)` — 只用 guard 启动
-4. 用返回的 `port` 调 `mcp__aedt__check_aedt_connection` / `connect_to_aedt`
-5. 收尾 `disconnect_from_aedt(close_desktop=true)` 或 `release_connection`
+3. 需要新会话时，只用 `mcp__aedt__launch_aedt(non_graphical=True, confirm_new_session=True)` 启动，按返回的端口连接。已登记的目标可直接按 PID 连接。
+4. 用户指定的空闲窗口若在 `scan.unmanaged` 中，将该行 PID 和完整创建时间传给 `adopt_aedt_session(pid=..., expected_create_time=...)`。等待用户在 Windows 弹窗确认，保持窗口打开，不代点确认。
+5. 接管成功后检查 `access`。若为 `read_only`，仅查询或读取。用 `read_existing_report(pid=...)` 列出当前设计已有报告，传入准确的 `report_name`、全新输出目录的绝对路径 `output_dir` 和 `format="csv"` 或 `format="jpg"` 导出。若为 `guarded`，仍须遵守原有审批规则。
+6. 用原 PID 和创建时间调用 `release_adopted_session(pid=..., expected_create_time=...)` 解除授权。不得关闭用户的窗口或工程。
 
 任何结构修改（几何、材料、馈电、setup）先向用户说明并取得明确同意，再执行；并在运行记录中保留
 变更前后的结构和证据。
@@ -47,14 +48,14 @@ ai-cae-toolbox create-run --solver aedt --case <case-name> --objective "<objecti
 ai-cae-toolbox write-smoke-template --solver aedt --run-dir <run-dir>
 -->
 
-本机等价流程（MCP：`ansys-aedt-mcp`，63 个工具，部署在 `C:\ProgramData\ansys-aedt-mcp`）：
+本机等价流程（MCP：`ansys-aedt-mcp`，部署在 `C:\ProgramData\ansys-aedt-mcp`）：
 
 1. `check_aedt_installed` — 确认 AEDT 版本与安装目录
 2. `check_aedt_status` / `list_aedt_sessions` — 看是否已有会话
 3. 只通过 guard 启动/接入会话：
    - 启动：`launch_aedt(non_graphical=True, confirm_new_session=True)`，用返回的 port
    - 已由 guard 启动：`connect_to_aedt(port=<guard 返回的 port>)`
-   - 用户自己的会话：先 `guard_status`；若显示 unmanaged，**停止**并让用户决定是否显式允许
+   - 用户自己的会话按上方流程接管。仅查看报告时读完即可收尾，跳过建模和求解步骤。
 4. `create_design` / `open_project` / 专用工具；`run_python_script`/`run_python_code` 默认被守卫拒绝（仅操作员可开启）
 5. `validate_design` → `analyze_design` → `get_analysis_status` → `export_results`
 
@@ -70,10 +71,10 @@ ai-cae-toolbox write-smoke-template --solver aedt --run-dir <run-dir>
 ## 本机运行要点（守卫模式）
 
 - 只用 guard 的 `launch_aedt` 启动会话；它会选择可用的 gRPC 端口并登记为 managed，不要再手工 `ansysedt.exe -grpcsrv 2001`。
-- 用户自己打开的 AEDT 是 **unmanaged**，`connect_to_aedt` 默认拒绝；需要用户显式决定，agent 不得自行放开。
+- 用户手动打开的窗口默认未登记。保持 `managed_only`，经用户确认接管后按 PID 操作。
 - 求解状态看 guard 的 `get_analysis_status` / `wait_for_solve`；返回 idle 不等于收敛，仍需 `finalize_solve` 和证据核验。
 - `export_results` 的 `output_path` 必填且只导出当前活动设计；不要写到 guard 状态目录。
-- 收尾用 `disconnect_from_aedt(close_desktop=true)` 或 `release_connection`；不要用 `Stop-Process`/`taskkill` 清理 AEDT 或删除 `.aedt.lock`。
+- 用户窗口用 `release_adopted_session` 解除授权。守卫新开的会话可用 `release_connection` 分离。不要用 `Stop-Process`/`taskkill` 清理 AEDT 或删除 `.aedt.lock`。
 - `run_python_code` / `run_python_script` 默认被 guard 拒绝；需要专用工具，不要自行开启。
 
 ## Select the Correct Route
