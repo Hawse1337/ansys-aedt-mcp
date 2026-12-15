@@ -98,8 +98,11 @@ class Shell:
         self.brand = tk.Frame(rail, height=96, bg=NAVY)
         self.brand.pack(fill="x")
         logo = asset_path("aedt_builder_approver_128.png")
-        if logo.is_file():
-            self.mark = tk.PhotoImage(file=str(logo)).subsample(3)
+        try:
+            self.mark = tk.PhotoImage(master=self.root, file=str(logo)).subsample(3)
+        except tk.TclError:
+            self.mark = None
+        if self.mark is not None:
             self.emblem = tk.Label(self.brand, image=self.mark, bg=NAVY, bd=0)
         else:
             self.emblem = tk.Label(self.brand, text="AB", bg=ACCENT, fg=CARD, font=("Segoe UI", 13, "bold"))
@@ -288,6 +291,8 @@ class Shell:
             (
                 ("Ctrl + 1 / 2 / 3", "切换待审批、历史和 Builder 审查"),
                 ("Ctrl + F", "搜索当前列表，支持空格分隔多个关键词"),
+                ("Ctrl + A / Delete", "审批历史与优化运行列表中全选或删除所选"),
+                ("Ctrl / Shift + 单击", "多选或连续选择多条记录"),
                 ("F5", "刷新当前页面"),
                 ("↑  /  ↓", "选择上一条或下一条申请"),
                 ("Enter", "待审批中打开审查，历史中展开详情"),

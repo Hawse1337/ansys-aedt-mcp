@@ -25,7 +25,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from aedt_debug_mode import debug_mode_enabled, set_debug_mode
-from approval_inbox import decide_request, delete_history, list_history
+from approval_inbox import TERMINAL_STATUSES, decide_request, delete_history, list_history
 from approval_inbox import list_pending as list_pending_requests
 from approval_inbox import pending_dir as approval_pending_dir
 from approval_inbox import reconcile_requests as reconcile_approval_requests
@@ -38,7 +38,8 @@ from approver_theme import ACCENT, BG, CARD, FONT, LINE, NAVY, TEXT, apply_moder
 from approver_shell import Shell, confirm_review
 from auto_approval import auto_approve_pending
 from notify import windows_toast
-from optimization_view import gate_for_campaign, is_optimizer_run, read_recent
+from optimization_dialog import RunsDialog
+from optimization_view import is_optimizer_run, read_recent
 from schema_editor import SchemaEditorDialog
 
 
@@ -206,8 +207,8 @@ class ApproverApp:
         )
         self.watcher.start()
         self._refresh_pending_requests()
-        self.root.after(300, self._tick_optimization)
-        self.root.after(1500, self._tick_auto_approval)
+        self._optimization_after = self.root.after(300, self._tick_optimization)
+        self._auto_after = self.root.after(1500, self._tick_auto_approval)
 
     def _build_editor(self) -> None:
         actions = ttk.Frame(self.editor, padding=(4, 12, 4, 2))
@@ -429,6 +430,7 @@ class ApproverApp:
         self._refresh_pending_requests()
 
     def _tick_auto_approval(self) -> None:
+        self.root.after_cancel(self._auto_after)
         if self.auto_approval_var.get():
             try:
                 reconcile_approval_requests(self.allowlist_path)
@@ -472,7 +474,7 @@ class ApproverApp:
                 self._auto_skips.clear()
             self._refresh_pending_requests(reconciled=True)
         try:
-            self.root.after(5000, self._tick_auto_approval)
+            self._auto_after = self.root.after(5000, self._tick_auto_approval)
         except tk.TclError:
             pass
 
@@ -568,21 +570,38 @@ class ApproverApp:
             messagebox.showerror("驳回失败", str(exc), parent=self.root)
         self._refresh_pending_requests()
 
-    def _delete_history(self, row: dict) -> None:
-        if not messagebox.askyesno("删除历史记录", "从审批历史中删除 %s 的这条记录？已生效的审批决定仍然有效。" %
-                                   row.get("builder_id"), icon="warning", default="no", parent=self.root):
+    def _delete_history(self, rows: list[dict]) -> None:
+        targets = [row for row in rows if row.get("status") in TERMINAL_STATUSES]
+        if not targets:
             return
-        try:
-            delete_history(row["request_id"], expected=row)
-        except (ValueError, OSError, TimeoutError) as exc:
-            messagebox.showerror("删除失败", str(exc), parent=self.root)
+        skipped = len(rows) - len(targets)
+        name = f"“{targets[0].get('builder_id')}”的这条" if len(targets) == 1 else f"所选的 {len(targets)} 条"
+        message = f"删除{name}已结束的审批记录？\n\n"
+        if skipped:
+            message += f"已选的 {skipped} 条待审批申请将保留。\n"
+        message += "历史详情将被清除。已生效的批准和驳回决定仍然有效。"
+        if not messagebox.askyesno("删除审批历史", message, icon="warning", default="no", parent=self.root):
+            return
+        failures = []
+        for row in targets:
+            try:
+                delete_history(row["request_id"], expected=row)
+            except (ValueError, OSError, TimeoutError) as exc:
+                failures.append(f"{row.get('builder_id')} · {exc}")
         self._refresh_pending_requests()
+        if failures:
+            messagebox.showwarning(
+                "部分记录未删除",
+                f"已删除 {len(targets) - len(failures)} 条，{len(failures)} 条未删除。\n\n"
+                + "\n".join(failures[:3]), parent=self.root,
+            )
 
     # ---- optimisation provenance ------------------------------------
     def _tick_optimization(self) -> None:
+        self.root.after_cancel(self._optimization_after)
         self._refresh_optimization_runs()
         try:
-            self.root.after(5000, self._tick_optimization)
+            self._optimization_after = self.root.after(5000, self._tick_optimization)
         except tk.TclError:
             pass
 
@@ -610,102 +629,19 @@ class ApproverApp:
         except tk.TclError:
             pass
 
-    def show_optimization_runs(self) -> None:
-        self._refresh_optimization_runs()
-        dialog = tk.Toplevel(self.root)
-        dialog.title("优化运行来源")
-        dialog.geometry("1120x560")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        ttk.Label(
-            dialog,
-            text=(
-                "这里显示 guard 记录的真实 builder 运行：aster/优化系统 会带 campaign 与完成门槛；"
-                "manual 表示手工/诊断运行，不计入优化完成度。"
-            ),
-            style="Muted.TLabel",
-            padding=10,
-        ).pack(fill="x")
-        columns = ("time", "source", "campaign", "builder", "candidate", "status", "gate")
-        dialog.configure(bg=CARD)
-        table = ttk.Frame(dialog)
-        table.pack(fill="both", expand=True, padx=10)
-        table.rowconfigure(0, weight=1)
-        table.columnconfigure(0, weight=1)
-        tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
-        vbar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
-        hbar = ttk.Scrollbar(table, orient="horizontal", command=tree.xview)
-        tree.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
-        vbar.grid(row=0, column=1, sticky="ns")
-        hbar.grid(row=1, column=0, sticky="ew")
-        for key, title, width in (
-            ("time", "时间", 155),
-            ("source", "来源", 110),
-            ("campaign", "Campaign", 220),
-            ("builder", "Builder", 100),
-            ("candidate", "候选/运行", 250),
-            ("status", "状态", 110),
-            ("gate", "完成门槛", 110),
-        ):
-            tree.heading(key, text=title)
-            tree.column(key, width=width, anchor="w", stretch=key in {"campaign", "candidate"})
-        tree.grid(row=0, column=0, sticky="nsew")
-        row_by_iid: dict[str, dict] = {}
-
-        def refresh() -> None:
-            tree.delete(*tree.get_children())
-            row_by_iid.clear()
-            self._refresh_optimization_runs()
-            for index, row in enumerate(self.optimization_rows):
-                iid = "%s:%d" % (row.get("at_utc", "run"), index)
-                row_by_iid[iid] = row
-                aster = is_optimizer_run(row)
-                source = "aster" if aster else "manual"
-                campaign_id = str(row.get("campaign_id") or "")
-                if aster and row.get("campaign_dir"):
-                    gate = gate_for_campaign(str(row["campaign_dir"]))
-                    gate_text = "PASS" if gate.get("passed") else "未完成"
-                else:
-                    gate_text = "—"
-                tree.insert("", "end", iid=iid, values=(
-                    str(row.get("at_utc") or ""),
-                    source,
-                    campaign_id or "—",
-                    str(row.get("builder_id") or ""),
-                    str(row.get("candidate_id") or row.get("run_id") or ""),
-                    str(row.get("status") or ""),
-                    gate_text,
-                ))
-            count = len(self.optimization_rows)
-            aster_count = sum(1 for row in self.optimization_rows if is_optimizer_run(row))
-            dialog.title("优化运行来源 — 共 %d 次，aster %d / manual %d" % (count, aster_count, count - aster_count))
-
-        def open_selected() -> None:
-            selection = tree.selection()
-            if not selection:
-                return
-            row = row_by_iid.get(selection[0], {})
-            target = row.get("campaign_dir") or row.get("outdir") or ""
-            if target and Path(target).is_dir():
-                os.startfile(target)  # noqa: S606
-
-        refresh()
-        buttons = ttk.Frame(dialog, padding=10)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="刷新", command=refresh).pack(side="left")
-        ttk.Button(buttons, text="打开选中 campaign/outdir", command=open_selected).pack(side="left", padx=6)
-        ttk.Button(buttons, text="关闭", command=dialog.destroy).pack(side="right")
-        tree.bind("<Double-1>", lambda _event: open_selected())
+    def show_optimization_runs(self) -> RunsDialog:
+        return RunsDialog(self.root, self._refresh_optimization_runs)
 
     def _on_close(self) -> None:
         if self.watcher is not None:
             self.watcher.stop()
-        if self._pending_refresh_after is not None:
-            try:
-                self.root.after_cancel(self._pending_refresh_after)
-            except tk.TclError:
-                pass
-            self._pending_refresh_after = None
+        for callback in (self._pending_refresh_after, self._optimization_after, self._auto_after):
+            if callback is not None:
+                try:
+                    self.root.after_cancel(callback)
+                except tk.TclError:
+                    pass
+        self._pending_refresh_after = None
         self.root.destroy()
 
     # ---- chrome ------------------------------------------------------

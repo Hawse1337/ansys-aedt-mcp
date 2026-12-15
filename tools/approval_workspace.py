@@ -8,7 +8,8 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
-from approval_inbox import status_label
+from approval_inbox import TERMINAL_STATUSES, status_label
+from selection_actions import SelectionActions
 
 from approver_theme import BG, CARD, FONT, LINE, MUTED, ACCENT, SOFT, STATUS_COLORS, SYMBOL, TEXT
 
@@ -207,7 +208,7 @@ class RequestPane(ttk.Frame):
         self.count = ttk.Label(toolbar, style="Muted.TLabel", font=(FONT, 9))
         self.count.grid(row=0, column=2, padx=12)
         ttk.Button(toolbar, text="刷新", command=refresh, style="Secondary.TButton").grid(
-            row=0, column=3, sticky="ns"
+            row=0, column=4, sticky="ns"
         )
         specs = [
             ("builder", "Builder", 186),
@@ -225,7 +226,7 @@ class RequestPane(ttk.Frame):
             columns=[k for k, _, _ in specs],
             show="tree headings",
             style="Approvals.Treeview",
-            selectmode="browse",
+            selectmode="extended" if history else "browse",
             height=6,
         )
         style = ttk.Style(self)
@@ -287,6 +288,15 @@ class RequestPane(ttk.Frame):
             self.empty, text="清除筛选", command=self.reset_filters, style="Ghost.TButton"
         )
         self.tree.bind("<<TreeviewSelect>>", self._show_details)
+        if history:
+            self.actions = SelectionActions(
+                toolbar,
+                self.tree,
+                lambda: self.rows,
+                self.remove,
+                eligible=lambda row: row.get("status") in TERMINAL_STATUSES,
+            )
+            self.actions.grid(row=0, column=3, sticky="ns", padx=(7, 7))
         self.tree.bind("<Button-3>", self._context)
         self.tree.bind("<Control-c>", lambda e: self._copy("reason"))
         self.tree.bind("<Escape>", lambda e: self.reset_filters())
@@ -311,14 +321,16 @@ class RequestPane(ttk.Frame):
         self.primary = ttk.Button(
             head, text="开始审查", style="Accent.TButton", command=lambda: self._act(self.review)
         )
-        self.secondary = ttk.Button(
-            head,
-            text="删除记录" if history else "驳回",
-            style="Danger.TButton",
-            command=lambda: self._act(self.remove if history else self.reject),
-        )
-        self.secondary.grid(row=0, column=4, padx=4)
-        if not history:
+        if history:
+            self.secondary = self.actions.delete
+            self.reader_delete = ttk.Button(
+                head, text="删除记录", style="Danger.TButton", command=self.actions.delete_selected
+            )
+        else:
+            self.secondary = ttk.Button(
+                head, text="驳回", style="Danger.TButton", command=lambda: self._act(self.reject)
+            )
+            self.secondary.grid(row=0, column=4, padx=4)
             self.primary.grid(row=0, column=5, padx=(4, 0))
         tk.Frame(reader, bg=LINE, height=1).pack(fill="x")
         box = ttk.Frame(reader)
@@ -354,11 +366,13 @@ class RequestPane(ttk.Frame):
     def _resize(self, event):
         if event.widget != self:
             return
+        if self.history:
+            self.hint.configure(text="搜索申请" if event.width < 930 else "搜索 Builder、申请原因或来源")
         if event.width < 715:
             self.copy.grid_remove()
         else:
             self.copy.grid()
-        if event.width < 575:
+        if event.width < (825 if self.history else 575):
             self.count.grid_remove()
         else:
             self.count.grid()
@@ -398,8 +412,17 @@ class RequestPane(ttk.Frame):
         if self._expanded:
             self.split.paneconfigure(self.table, hide=False)
             self.expand.configure(text="展开")
+            if self.history:
+                self.reader_delete.grid_remove()
             self._focus_table()
         else:
+            if self.history:
+                # Expanded mode displays one record. Never delete other hidden selections.
+                active = self.selected_row()["request_id"]
+                self.tree.selection_set(active)
+                self.tree.focus(active)
+                self._show_details()
+                self.reader_delete.grid(row=0, column=4, padx=4)
             self.split.paneconfigure(self.table, hide=True)
             self.expand.configure(text="收起")
             self.details.focus_set()
@@ -424,7 +447,8 @@ class RequestPane(ttk.Frame):
         iid = self.tree.identify_row(event.y)
         if not iid or iid not in self.rows:
             return
-        self.tree.selection_set(iid)
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
         self.tree.focus(iid)
         row = self.rows[iid]
         if hasattr(self, "_menu"):
@@ -448,7 +472,8 @@ class RequestPane(ttk.Frame):
 
     def selected_row(self):
         ids = self.tree.selection()
-        return self.rows.get(ids[0]) if ids else None
+        focus = self.tree.focus()
+        return self.rows.get(focus if focus in ids else ids[0]) if ids else None
 
     def _act(self, action):
         row = self.selected_row()
@@ -520,14 +545,26 @@ class RequestPane(ttk.Frame):
         if getattr(self, "_resetting", False):
             return
         query, choice = self.query.get(), self.choice.get()
+        filter_changed = (query, choice) != getattr(self, "_last_filter", None)
+        self._last_filter = (query, choice)
         entries = [(i, r) for i, r in self._source.items() if matches(r, query, choice, self.history)]
         if self._sort:
             entries.sort(key=lambda pair: self._cell(pair[1], self._sort).casefold(), reverse=self._descending)
         fresh = dict(entries)
         total = len(self._source)
-        self.count.configure(text=f"{len(fresh)} / {total} 条" if total != len(fresh) else f"共 {total} 条")
         selected = self.tree.selection()
+        focus = self.tree.focus()
         if fresh != self.rows or list(fresh) != list(self.rows):
+            had_rows = bool(self.rows)
+            keep = [
+                key
+                for key in selected
+                if key in fresh
+                and (
+                    self.rows.get(key) == fresh[key]
+                    or (len(selected) == 1 and self.rows[key].get("status") == "pending")
+                )
+            ]
             self._widths = {k: self.tree.column(k, "width") for k in self.tree["columns"]}
             for iid in self.rows.keys() - fresh.keys():
                 self.tree.delete(iid)
@@ -545,17 +582,23 @@ class RequestPane(ttk.Frame):
                 else:
                     self.tree.insert("", index, iid=iid, **appearance)
             self.rows = fresh
-            lost = not selected or selected[0] not in fresh
+            lost = not keep
             if lost and self._expanded:
                 self._expanded = False
                 self.split.paneconfigure(self.table, hide=False)
                 self.expand.configure(text="展开")
-            if fresh:
-                item = next(iter(fresh)) if lost else selected[0]
+                if self.history:
+                    self.reader_delete.grid_remove()
+            if keep:
+                self.tree.selection_set(*keep)
+                self.tree.focus(focus if focus in keep else keep[0])
+            elif fresh and (not self.history or not had_rows or filter_changed):
+                item = next(iter(fresh))
                 self.tree.selection_set(item)
                 self.tree.focus(item)
-                if lost:
-                    self.tree.see(item)
+                self.tree.see(item)
+            elif self.tree.selection():
+                self.tree.selection_remove(*self.tree.selection())
         if fresh:
             self.empty.place_forget()
         else:
@@ -579,8 +622,21 @@ class RequestPane(ttk.Frame):
         row = self.selected_row()
         pending = bool(row and row.get("status") == "pending")
         self.primary.state(["!disabled"] if pending and not self.history else ["disabled"])
-        can_change = bool(row and (not pending if self.history else pending))
-        self.secondary.state(["!disabled"] if can_change else ["disabled"])
+        visible, total = len(self.rows), len(self._source)
+        counter = f"{visible} / {total} 条" if visible != total else f"共 {total} 条"
+        if self.history:
+            self.actions.sync()
+            self.reader_delete.state(["!disabled"] if row and not pending else ["disabled"])
+            n = len(self.tree.selection())
+            if n:
+                counter = f"已选 {n} / {visible} 条"
+                keep = sum(item.get("status") == "pending" for item in self.actions.selection())
+                if keep and n > 1:
+                    counter = f"已选 {n} 条 · 保留待审批 {keep} 条"
+        else:
+            self.secondary.state(["!disabled"] if pending else ["disabled"])
+        self.count.configure(text=counter)
+        self.expand.state(["!disabled"] if row else ["disabled"])
         self.copy.state(["!disabled"] if row and row.get("reason") else ["disabled"])
         diagnostic = self.auto_check(row) if pending else None
         if (row, diagnostic) == getattr(self, "_rendered", object()):
@@ -588,6 +644,9 @@ class RequestPane(ttk.Frame):
         self._rendered = (row, diagnostic)
         self.details.configure(state="normal")
         self.details.delete("1.0", "end")
+        if not row:
+            self.badge.configure(text="", bg=CARD)
+            self.title.configure(text="请选择记录" if self.rows else "")
         if row:
             label = status_label(row)
             fg, bg = STATUS_COLORS.get(label, (MUTED, SOFT))
