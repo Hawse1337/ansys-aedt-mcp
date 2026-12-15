@@ -72,8 +72,8 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.5/AEDT.Builder.Approver.exe).
-Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.5/v1.8.5.SHA256SUMS.txt).
+[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/AEDT.Builder.Approver.exe).
+Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/v1.8.6.SHA256SUMS.txt).
 Exit the previous approval app before launching the new copy. AEDT can stay open.
 
 ![Pending requests and an automatic approval explanation with simulated data](approver.png)
@@ -318,7 +318,7 @@ notification center. If Focus Assist / Do Not Disturb is on, Windows can still s
 Pass `--no-enable-notifications` if you only want the shortcut/AUMID and prefer to control the
 global Windows notification setting yourself.
 
-## GUI v13: optimisation provenance and completion gate
+## Optimisation provenance and completion gate
 
 `run_approved_builder` accepts optional provenance fields:
 `campaign_id`, `campaign_dir`, `candidate_id`, `purpose`, `source`, `optimizer`. They are
@@ -329,13 +329,16 @@ campaign/candidate id.
 The guard appends each approved-builder run to `%LOCALAPPDATA%\ansys-aedt-mcp\optimization_runs.jsonl`.
 `submit_guarded_run` submissions are recorded too (`builder_id="guarded_run"`, default `source=manual`),
 so a manual solve that bypasses the approved builder is still visible as a manual run.
-GUI v13 adds:
+The Windows app shows the following information.
 
-- a **优化运行 (N)** button listing recent runs with source (`aster` vs `manual`), campaign,
-  builder, candidate and status;
-- a main-window line: `最近 builder 运行：aster/优化系统 ...` or `manual/手工 ...`;
-- a **完成门槛** column read from `optimization_gate.json` / `optimization_manifest.json`
-  (`PASS` / `未完成` / `—`).
+- **优化运行** lists the source, campaign, Builder, candidate and recorded status.
+- **完成门槛** shows the current campaign state. Search for **等待审批** (waiting for
+  approval), **预检受阻** (project preflight blocked) or **运行中** (running). A
+  previous pass cannot override these states. After resuming a campaign, press
+  **F5** to refresh. The recorded status of an earlier attempt stays unchanged.
+- The app checks `optimization_manifest.json` before `optimization_gate.json`.
+  The completion column shows **PASS** for a passed gate and **未完成** for
+  an incomplete check. Manual events without a campaign gate display **—**.
 
 The aster side provides `aster.approved_builder`:
 `ApprovedBuilderExecutor` evaluates a candidate through `run_approved_builder` and parses the

@@ -10,7 +10,9 @@
 
 This module lets MCP clients such as Codex and DeepSeek Harness control Ansys Electronics Desktop through PyAEDT. AEDT 2026 R1 is the default and live-tested target.
 
-**[AEDT Builder Approver 1.8.5 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.5/AEDT.Builder.Approver.exe)** · Search requests, expand long explanations and inspect new Builders before approval. [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.5)
+**[AEDT Builder Approver 1.8.6 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/AEDT.Builder.Approver.exe)** · Search requests, expand long explanations and inspect new Builders before approval. [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.6)
+
+In **优化运行**, search by the current Aster campaign state, including **等待审批** (waiting for approval) and **预检受阻** (project preflight blocked). Press **F5** after resuming a campaign. The earlier event retains its recorded status.
 
 **Guard rails:** managed-only AEDT attach, unmanaged-session detection, best-effort command audit, arbitrary-code off by default, and a fail-closed policy shipped for both clients. Start with [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) and [docs/CLIENTS.md](docs/CLIENTS.md); DSH/Codex ready-to-use configs and the patched AEDT skill live under [examples/clients/](examples/clients/).
 
@@ -349,7 +351,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.5)
+## Enforcement boundary (v1.8.6)
 
 The registry includes guard launches and existing windows confirmed by their operator.
 `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every

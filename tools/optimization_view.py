@@ -160,37 +160,76 @@ def is_optimizer_run(row: dict[str, Any]) -> bool:
     )
 
 
-def gate_for_campaign(campaign_dir: str) -> dict[str, Any]:
-    """Read a gate written by antopt.optimization_gate; never raises."""
+_IN_PROGRESS = {
+    "waiting_for_approval": "等待审批",
+    "waiting_for_preflight": "预检受阻",
+    "running": "运行中",
+}
+
+
+def gate_label(gate: dict[str, Any]) -> str:
+    """Keep the live campaign state separate from each immutable Builder event."""
+    status = str(gate.get("campaign_status") or "")
+    if status in _IN_PROGRESS:
+        return _IN_PROGRESS[status]
+    return "PASS" if gate.get("passed") is True else "未完成"
+
+
+def gate_for_campaign(campaign_dir: str, *, campaign_id: str = "") -> dict[str, Any]:
+    """Read Aster's current campaign status before trusting its last completion gate."""
     if not campaign_dir:
         return {"available": False, "passed": False, "missing": ["campaign_dir"]}
     root = Path(campaign_dir)
-    gate_path = root / GATE_NAME
-    if gate_path.is_file():
-        try:
-            data = json.loads(gate_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                data.setdefault("available", True)
-                return data
-        except (OSError, ValueError):
-            pass
-    manifest_path = root / MANIFEST_NAME
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads((root / MANIFEST_NAME).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("invalid campaign manifest")
+    except FileNotFoundError:
+        manifest = {}  # Earlier installations can have a standalone gate.
     except (OSError, ValueError):
-        return {"available": False, "passed": False, "missing": ["optimization_gate.json"]}
+        return {"available": False, "passed": False, "missing": [MANIFEST_NAME]}
+
+    mismatched = {"available": False, "passed": False, "missing": ["matching_campaign_id"]}
+    if campaign_id and manifest.get("campaign_id") and campaign_id != manifest["campaign_id"]:
+        return mismatched
+    status = str(manifest.get("status") or "").strip().lower()
+    # Aster writes the current status before regenerating the gate. A paused
+    # campaign can already have a feasible design and a nonempty Pareto front.
+    # Only current submission state matters. Past refusals remain in runs.
+    if manifest.get("pending_candidate_id"):
+        status = "running"
+    if status in _IN_PROGRESS or status == "failed":
+        check = "no_pending_submission" if status.startswith("waiting_for_") else "completed"
+        return {"available": True, "passed": False, "source": "manifest",
+                "campaign_status": status, "checks": {check: False}, "missing": [check]}
+
+    try:
+        data = json.loads((root / GATE_NAME).read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or type(data.get("passed")) is not bool:
+            raise ValueError("invalid campaign gate")
+        expected = campaign_id or manifest.get("campaign_id")
+        if expected and data.get("campaign_id") and expected != data["campaign_id"]:
+            return mismatched
+        return {**data, "available": True, "campaign_status": status}
+    except FileNotFoundError:
+        if not manifest:
+            return {"available": False, "passed": False, "missing": [GATE_NAME]}
+    except (OSError, ValueError):
+        return {"available": False, "passed": False, "missing": [GATE_NAME]}
+
+    runs = manifest.get("runs")
+    acceptance = manifest.get("acceptance")
     checks = {
         "manifest": True,
         "optimizer": str(manifest.get("optimizer") or "").lower() == "aster",
         "source": str(manifest.get("source") or "").lower() in {"aster", "optimizer"},
-        "completed_runs": any(
+        "completed_runs": isinstance(runs, list) and any(
             str(row.get("status") or "").upper() == "COMPLETED"
-            for row in (manifest.get("runs") or [])
+            for row in runs
             if isinstance(row, dict)
         ),
         "pareto": bool(manifest.get("pareto")),
-        "acceptance": bool(manifest.get("acceptance"))
-        and (not isinstance(manifest.get("acceptance"), dict) or bool(manifest["acceptance"].get("passed"))),
+        "acceptance": isinstance(acceptance, dict) and acceptance.get("passed") is True,
     }
     missing = [name for name, passed in checks.items() if not passed]
     return {
@@ -199,4 +238,5 @@ def gate_for_campaign(campaign_dir: str) -> dict[str, Any]:
         "checks": checks,
         "missing": missing,
         "source": "manifest",
+        "campaign_status": status,
     }

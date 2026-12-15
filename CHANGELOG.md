@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.6 - 2026-12-16
+
+- Show Aster campaigns waiting for approval, blocked by project preflight,
+  or running in the optimization runs dialog. Search includes the current
+  campaign state. Refresh after resuming a campaign to see its latest state.
+- Check the current manifest before displaying a completion gate. An older
+  pass or a feasible candidate can no longer hide a paused campaign. Keep
+  campaign IDs separate when a directory is reused.
+- This update changes the Windows approval app's display only. Approval
+  decisions, Builder execution, solver sessions and export behavior are unchanged.
+
 ## 1.8.5 - 2026-12-15
 
 - Check all open projects before loading a Builder and after it returns.

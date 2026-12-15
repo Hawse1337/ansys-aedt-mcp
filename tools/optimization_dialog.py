@@ -8,7 +8,7 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 
 from approver_theme import ACCENT, CARD, FONT, MUTED
-from optimization_view import gate_for_campaign, is_optimizer_run, read_recent, remove_runs
+from optimization_view import gate_for_campaign, gate_label, is_optimizer_run, read_recent, remove_runs
 from selection_actions import SelectionActions
 
 
@@ -120,16 +120,18 @@ class RunsDialog(tk.Toplevel):
                 row.get("candidate_id") or row.get("run_id") or "—",
                 row.get("status") or "—",
             )
-            if terms:
-                text = " ".join(map(str, (*values, row.get("run_id") or ""))).casefold()
-                if not all(term in text for term in terms):
-                    continue
             gate = "—"
             if aster and row.get("campaign_dir"):
                 path = str(row["campaign_dir"])
-                if path not in self.gates:
-                    self.gates[path] = "PASS" if gate_for_campaign(path).get("passed") else "未完成"
-                gate = self.gates[path]
+                campaign = str(row.get("campaign_id") or "")
+                cache_key = (path, campaign)
+                if cache_key not in self.gates:
+                    self.gates[cache_key] = gate_label(gate_for_campaign(path, campaign_id=campaign))
+                gate = self.gates[cache_key]
+            if terms:
+                text = " ".join(map(str, (*values, gate, row.get("run_id") or ""))).casefold()
+                if not all(term in text for term in terms):
+                    continue
             tags = ("alternate",) if len(self.rows) % 2 else ()
             self.rows[key] = row
             self.tree.insert("", "end", iid=key, values=(*values, gate), tags=tags)

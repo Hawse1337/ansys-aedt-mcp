@@ -54,6 +54,90 @@ def test_reads_provenance_and_gate(tmp_path: Path, monkeypatch):
     assert optimization_view.gate_for_campaign(str(tmp_path / "missing"))["passed"] is False
 
 
+def _campaign(path, status):
+    payload = {
+        "campaign_id": "c1", "status": status, "optimizer": "aster", "source": "aster",
+        "runs": [{"status": "COMPLETED"}, {"status": "APPROVAL_REQUIRED"},
+                 {"status": "PREFLIGHT_BLOCKED"}],
+        "pareto": [{"candidate_id": "a"}], "acceptance": {"passed": True},
+    }
+    (path / optimization_view.MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
+    return payload
+
+
+@pytest.mark.parametrize("old_pass", [True, False, None])
+@pytest.mark.parametrize("status,label", [
+    ("waiting_for_approval", "等待审批"), ("waiting_for_preflight", "预检受阻"),
+])
+def test_current_pause_overrides_gate_and_feasible_history(tmp_path, old_pass, status, label):
+    _campaign(tmp_path, status)
+    if old_pass is not None:
+        (tmp_path / optimization_view.GATE_NAME).write_text(json.dumps({"passed": old_pass}), encoding="utf-8")
+    gate = optimization_view.gate_for_campaign(str(tmp_path), campaign_id="c1")
+    assert gate["passed"] is False
+    assert "no_pending_submission" in gate["missing"]
+    assert optimization_view.gate_label(gate) == label
+
+
+def test_resumed_and_reused_directories_do_not_inherit_the_wrong_status(tmp_path):
+    path = str(tmp_path)
+    gate_path = tmp_path / optimization_view.GATE_NAME
+    gate_path.write_text('{"passed":true, "campaign_id":"c1"}', encoding="utf-8")
+    manifest = _campaign(tmp_path, "waiting_for_preflight")
+    manifest["pending_candidate_id"] = "retry"
+    (tmp_path / optimization_view.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    assert optimization_view.gate_label(optimization_view.gate_for_campaign(path)) == "运行中"
+    for status in ("running", "failed"):
+        _campaign(tmp_path, status)
+        assert optimization_view.gate_for_campaign(path)["passed"] is False
+    _campaign(tmp_path, "completed")
+    assert optimization_view.gate_label(optimization_view.gate_for_campaign(path)) == "PASS"
+    assert optimization_view.gate_for_campaign(path, campaign_id="old")["passed"] is False
+    gate_path.write_text('{"passed":true,"campaign_id":"old"}', encoding="utf-8")
+    assert optimization_view.gate_for_campaign(path)["passed"] is False
+    gate_path.unlink()
+    assert optimization_view.gate_for_campaign(path)["passed"] is True
+
+
+@pytest.mark.parametrize("name,bad_data", [
+    (optimization_view.MANIFEST_NAME, "[]"),
+    (optimization_view.MANIFEST_NAME, "{"),
+    (optimization_view.GATE_NAME, '{"passed":"false"}'),
+    (optimization_view.GATE_NAME, "{"),
+])
+def test_bad_files_do_not_turn_into_passes(tmp_path, name, bad_data):
+    _campaign(tmp_path, "completed")
+    (tmp_path / optimization_view.GATE_NAME).write_text('{"passed":true}', encoding="utf-8")
+    (tmp_path / name).write_text(bad_data, encoding="utf-8")
+    assert optimization_view.gate_for_campaign(str(tmp_path))["passed"] is False
+
+
+def test_runs_dialog_filters_current_gate_and_keeps_recorded_event(tmp_path, isolated_runs):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from optimization_dialog import RunsDialog
+
+    _campaign(tmp_path, "waiting_for_preflight")
+    items = [{"source": "aster", "campaign_dir": str(tmp_path), "campaign_id": cid,
+              "status": "refused"} for cid in ("c1", "old")]
+    content = "\n".join(map(json.dumps, items))
+    isolated_runs.write_text(content, encoding="utf-8")
+    dialog = SimpleNamespace(tree=Mock(), gates={}, query=Mock(), empty=Mock(), sync=Mock(), on_refresh=Mock())
+    dialog.tree.selection.return_value = dialog.tree.get_children.return_value = ()
+    dialog.query.get.return_value = "预检受阻"
+    dialog.render = lambda: RunsDialog.render(dialog)
+    RunsDialog.refresh(dialog)
+    assert [r["campaign_id"] for r in dialog.rows.values()] == ["c1"]
+    assert dialog.tree.insert.call_args.kwargs["values"][-2:] == ("refused", "预检受阻")
+    _campaign(tmp_path, "completed")
+    dialog.query.get.return_value = "pass"
+    RunsDialog.refresh(dialog)
+    assert [r["campaign_id"] for r in dialog.rows.values()] == ["c1"]
+    assert dialog.tree.insert.call_args.kwargs["values"][-2:] == ("refused", "PASS")
+    assert isolated_runs.read_text(encoding="utf-8") == content
+
+
 def test_remove_selected_events_is_local_to_account_and_source(isolated_runs, tmp_path, monkeypatch):
     gate = tmp_path / "optimization_gate.json"
     gate.write_bytes(b'{"passed":true}')
