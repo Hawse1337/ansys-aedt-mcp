@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.5 - 2026-12-15
+
+- Check all open projects before loading a Builder and after it returns.
+  Incompatible windows now return BUILDER_PROJECT_PREFLIGHT before the run.
+  The check reads project handles without switching the active project.
+- Allow custom and preset report images on idle, guarded adopted HFSS windows.
+  Verify the active design and the exported file. Preserve existing reports
+  and images. Read-only windows still require a saved report.
+- Add Select All and confirmed batch deletion to approval history and the
+  optimization run list. Pending requests stay visible. Removing run entries
+  only changes the current user's view and keeps tasks, logs and results.
+
 ## 1.8.4 - 2026-12-15
 
 - Redesign AEDT Builder Approver for Windows with a green and teal workspace,

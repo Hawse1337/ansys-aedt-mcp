@@ -72,8 +72,8 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.4/AEDT.Builder.Approver.exe).
-Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.4/v1.8.4.SHA256SUMS.txt).
+[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.5/AEDT.Builder.Approver.exe).
+Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.5/v1.8.5.SHA256SUMS.txt).
 Exit the previous approval app before launching the new copy. AEDT can stay open.
 
 ![Pending requests and an automatic approval explanation with simulated data](approver.png)
@@ -92,6 +92,11 @@ details from the desk. The registered builder and the decision receipt used by
 the guard remain available. **Builder 审查** supports selecting a candidate
 directly. Approving it verifies the SHA-256, stages the script and updates the
 allowlist atomically.
+
+In **审批历史** and **优化运行**, select the visible rows with **Ctrl+A**.
+Press **Delete** and review the count before confirming. History deletion
+skips pending requests. Removing optimization entries affects only your own
+list. It leaves tasks, simulation results and raw logs intact.
 
 For a project-specific desktop install, `%LOCALAPPDATA%\ansys-aedt-mcp\approver-profile.json`
 can set `allowlist`, `state_dir` and optionally `approved_dir` to absolute paths.
