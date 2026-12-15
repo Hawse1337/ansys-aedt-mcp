@@ -262,7 +262,7 @@ def status(record, running):
 
 def dispatch(record, native, target, command, arguments):
     """Keep window ownership with the user, including during broker shutdown."""
-    from .existing_desktop import READ_COMMANDS, read_existing, _check_native
+    from .existing_desktop import READ_COMMANDS, _check_native, needs_report_creation, read_existing
 
     if command in {"abort_analysis", "close_projects", "clear_aedt", "run_python_script",
                    "run_python_code", "export_saved_fields", "export_saved_results"}:
@@ -274,6 +274,13 @@ def dispatch(record, native, target, command, arguments):
         raise ValueError("A simulation is running. Leave the window open and wait for it to finish")
     if command == "adopt_aedt_session":
         return {**current, "connected": True, "aedt_version": record["version"]}
+    # Saved reports use the native reader. Generating plots needs the HFSS postprocessor
+    # and the effective grant (an unknown solver state downgrades a guarded grant).
+    if (command == "export_report_image" and current["access"] == "guarded"
+            and needs_report_creation(arguments)):
+        if arguments.get("report_name") and not arguments.get("report_specs"):
+            raise ValueError("Omit keep_report when exporting an existing report_name")
+        return None
     if command in READ_COMMANDS:
         result = read_existing(native, pid=record["pid"], port=record["port"], version=record["version"],
                                target=target, command=command, arguments=arguments)

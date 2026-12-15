@@ -1,6 +1,7 @@
 """End-to-end policy checks using fake Windows identities and a native desktop."""
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, AsyncMock
 
@@ -293,6 +294,203 @@ def test_guarded_operations_go_through_normal_backend_and_recheck_identity(windo
     with pytest.raises(backend.BackendCommandError, match="PID"):
         w.broker.execute(TARGET, "run_approved_builder", {})
     ordinary.assert_called_once()
+
+
+@pytest.fixture
+def report_window(window, tmp_path, monkeypatch):
+    """An idle, borrowed desktop with an open HFSS design and a saved Gain report."""
+    w = window
+    w.native.GetGrpcServerPort = lambda: 50113
+    w.native.AreThereSimulationsRunning = lambda: 0
+    project = tmp_path / "P.aedt"
+    project.touch()
+    w.native.GetActiveProject().GetPath = lambda: str(tmp_path)
+    design = w.native.GetActiveProject().GetActiveDesign()
+    design.GetDesignType = lambda: "HFSS"
+    w.desktop.project_list = ["P"]
+    w.desktop.project_path = lambda name: str(tmp_path)
+    w.desktop.design_list = lambda name: ["A"]
+    w.desktop.design_type = lambda name, design_name: "HFSS"
+    out = tmp_path / "images"
+
+    def export(directory, name, **kwargs):
+        image = Path(directory.rstrip("\\/")) / (name + ".jpg")
+        image.write_bytes(b"native image")
+        return str(image)
+
+    post = SimpleNamespace(
+        oreportsetup=design.GetModule("ReportSetup"),
+        create_report=Mock(side_effect=lambda **kw: kw["plot_name"]),
+        export_report_to_jpg=export, delete_report=Mock(return_value=True),
+    )
+    hfss = Mock(return_value=SimpleNamespace(
+        desktop_class=w.desktop, odesign=design, post=post, project_name="P", design_name="A",
+    ))
+    monkeypatch.setattr(w.broker, "_hfss_factory", hfss)
+    assert adopt(w)["access"] == "guarded"
+    w.hfss, w.post = hfss, post
+    w.project_path, w.images = project, out
+    w.spec = {"name": "Cut", "expressions": ["dB(GainTotal)"], "plot_type": "Radiation Pattern",
+              "primary_sweep_variable": "Theta", "variations": {"Freq": ["10GHz"], "Phi": ["0deg"]}}
+    return w
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_guarded_report_specs_export_through_adopted_hfss(report_window, monkeypatch, keep):
+    """Exercise the MCP tool, adoption dispatch and actual image exporter."""
+    w = report_window
+    commands = []
+
+    async def execute(target, command, arguments, timeout):
+        commands.append(command)
+        return w.broker.execute(target, command, arguments)
+
+    monkeypatch.setattr(mcp_server.worker_client, "execute_async", execute)
+    result = asyncio.run(mcp_server.export_report_image(
+        str(w.project_path), "A", str(w.images), report_specs=[w.spec], keep_report=keep, port=50113,
+    ))
+    assert commands == ["export_report_image"]
+    assert result["exported"] and result["files"]["Cut"]["exists"]
+    assert (w.images / "Cut.jpg").read_bytes() == b"native image"
+    assert w.hfss.call_args.kwargs["port"] == 50113
+    assert w.hfss.call_args.kwargs["new_desktop"] is False
+    if keep:
+        assert result["files"]["Cut"]["kept_report"] == "Cut"
+        w.post.delete_report.assert_not_called()
+    else:
+        w.post.delete_report.assert_called_once_with("Cut")
+    w.desktop.release_desktop.assert_not_called()
+
+
+def test_guarded_default_plot_accepts_prefixed_design_and_keeps_plot(report_window):
+    w = report_window
+    w.native.GetActiveProject().GetActiveDesign().GetName = lambda: "HFSS;A"
+    args = dict(project_name="P", design_name="A", output_dir=str(w.images),
+                plots=["e"], keep_report=True)
+    result = w.broker.execute(TARGET, "export_report_image", args)
+    assert result["files"]["PE_10"]["kept_report"] == "PE_10"
+    assert (w.images / "PE_10.jpg").read_bytes() == b"native image"
+    assert not result["read_only"]
+    w.post.delete_report.assert_not_called()
+
+
+@pytest.mark.parametrize("problem", ["missing", "empty", "previous"])
+def test_guarded_image_requires_a_new_nonempty_export(report_window, problem):
+    w = report_window
+    if problem == "previous":
+        w.images.mkdir()
+        (w.images / "Cut.jpg").write_bytes(b"old")
+
+    def export(directory, name, **kwargs):
+        if problem == "empty":
+            (Path(directory) / (name + ".jpg")).touch()
+        return True
+
+    w.post.export_report_to_jpg = export
+    args = dict(project_name="P", design_name="A", output_dir=str(w.images), report_specs=[w.spec])
+    with pytest.raises(backend.BackendCommandError, match="Cut"):
+        w.broker.execute(TARGET, "export_report_image", args)
+    if problem == "previous":
+        assert (w.images / "Cut.jpg").read_bytes() == b"old"
+    else:
+        assert not (w.images / "Cut.jpg").exists()
+    w.post.delete_report.assert_called_once_with("Cut")
+
+
+@pytest.mark.parametrize("inactive", ["project", "path", "design", "type"])
+def test_guarded_report_creation_never_switches_active_target(report_window, inactive):
+    w = report_window
+    # P/A remains open but the operator has selected another project or design.
+    project = w.native.GetActiveProject()
+    if inactive == "project":
+        w.native.GetProjectList = lambda: ["P", "Other"]
+        w.desktop.project_list = ["P", "Other"]
+        project.GetName = lambda: "Other"
+    elif inactive == "path":
+        project.GetPath = lambda: str(w.project_path.parent / "other")
+    elif inactive == "type":
+        project.GetActiveDesign().GetDesignType = lambda: "Maxwell 3D"
+    else:
+        w.desktop.design_list = lambda name: ["A", "B"]
+        project.GetActiveDesign().GetName = lambda: "B"
+    args = dict(project_name=str(w.project_path), design_name="A", output_dir=str(w.images),
+                report_specs=[w.spec])
+    with pytest.raises(backend.BackendCommandError):
+        w.broker.execute(TARGET, "export_report_image", args)
+    w.hfss.assert_not_called()
+    w.post.create_report.assert_not_called()
+    assert not w.images.exists()
+
+
+def test_guarded_report_creation_preserves_existing_name(report_window):
+    w = report_window
+    args = dict(project_name=str(w.project_path), design_name="A", output_dir=str(w.images),
+                report_specs=[dict(w.spec, name="Gain")])
+    with pytest.raises(backend.BackendCommandError, match="Gain"):
+        w.broker.execute(TARGET, "export_report_image", args)
+    w.post.create_report.assert_not_called()
+    w.post.delete_report.assert_not_called()
+    assert not (w.images / "Gain.jpg").exists()
+
+
+def test_guarded_overlay_collision_only_removes_our_new_report(report_window):
+    w = report_window
+    spec = dict(w.spec, overlay_specs=[dict(w.spec, name="gAin")])
+    args = dict(project_name="P", design_name="A", output_dir=str(w.images),
+                report_specs=[spec], keep_report=True)
+    with pytest.raises(backend.BackendCommandError, match="already exists"):
+        w.broker.execute(TARGET, "export_report_image", args)
+    w.post.create_report.assert_called_once()
+    w.post.delete_report.assert_called_once_with("Cut")
+
+
+@pytest.mark.parametrize("options", [{}, {"plots": ["e"]}])
+def test_guarded_new_report_plots_use_normal_backend(window, monkeypatch, tmp_path, options):
+    window.native.GetGrpcServerPort = lambda: 50113
+    window.native.AreThereSimulationsRunning = lambda: False
+    assert adopt(window)["access"] == "guarded"
+    ordinary = Mock(return_value={"files": {}})
+    monkeypatch.setattr(window.broker, "_execute", ordinary)
+    args = dict(options, project_name="P", design_name="A", output_dir=str(tmp_path / "images"))
+    window.broker.execute(TARGET, "export_report_image", args)
+    ordinary.assert_called_once_with(TARGET, "export_report_image", args)
+
+
+def test_guarded_saved_report_still_uses_native_read_path(window, tmp_path, monkeypatch):
+    window.native.GetGrpcServerPort = lambda: 50113
+    window.native.AreThereSimulationsRunning = lambda: 0
+    assert adopt(window)["access"] == "guarded"
+    ordinary = Mock(side_effect=AssertionError("Must not create a report"))
+    monkeypatch.setattr(window.broker, "_execute", ordinary)
+    report = window.native.GetActiveProject().GetActiveDesign().GetModule("ReportSetup")
+    report.ExportImageToFile = lambda name, path, width, height: Path(path).write_bytes(b"saved image")
+    args = dict(project_name="P", design_name="A", report_name="Gain", output_dir=str(tmp_path / "jpg"))
+    result = window.broker.execute(TARGET, "export_report_image", args)
+    assert result["preserved_saved_report"] and result["access"] == "guarded"
+    assert Path(result["files"]["Gain"]["path"]).read_bytes() == b"saved image"
+    ordinary.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["read_only", "unknown", "running", "revoked"])
+def test_report_creation_requires_current_idle_grant(window, monkeypatch, tmp_path, reason):
+    window.native.GetGrpcServerPort = lambda: 50113
+    if reason != "read_only":
+        window.native.AreThereSimulationsRunning = lambda: 0
+    assert adopt(window)["access"] == ("read_only" if reason == "read_only" else "guarded")
+    if reason == "revoked":
+        assert adoption.forget(PID, CREATED)
+    else:
+        # A previously read-only grant cannot auto-upgrade even when idle later.
+        window.native.AreThereSimulationsRunning = lambda: {"unknown": None, "running": 1, "read_only": 0}[reason]
+    ordinary = Mock(side_effect=AssertionError("Must not dispatch to the ordinary backend"))
+    monkeypatch.setattr(window.broker, "_execute", ordinary)
+    for options in ({}, {"plots": ["e"]}, {"report_specs": [{"name": "Cut"}]},
+                    {"report_name": "Gain", "keep_report": True}):
+        args = dict(options, project_name="P", design_name="A", output_dir=str(tmp_path / "images"))
+        with pytest.raises(backend.BackendCommandError):
+            window.broker.execute(TARGET, "export_report_image", args)
+    ordinary.assert_not_called()
+    assert not (tmp_path / "images").exists()
 
 
 def test_only_unique_local_listeners_are_eligible(monkeypatch):

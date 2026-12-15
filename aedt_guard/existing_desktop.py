@@ -107,6 +107,35 @@ def _matches(project, requested):
     return bool(directory) and path.resolve() == (Path(directory) / (project.GetName() + ".aedt")).resolve()
 
 
+def _design_name(design):
+    # Some AEDT releases return a type prefix, as in GetTopDesignList().
+    return design.GetName().rsplit(";", 1)[-1] if design is not None else None
+
+
+def _active_selection(native, requested, wanted):
+    project = native.GetActiveProject()
+    if not _matches(project, requested):
+        raise ValueError("Select the requested active project in AEDT first")
+    design = project.GetActiveDesign() if project is not None else None
+    if wanted and wanted != _design_name(design):
+        raise ValueError("Select the requested active design in AEDT first")
+    return project, design
+
+
+def active_hfss_path(native, requested, wanted) -> str:
+    """Verify the target of an adopted-window export without changing the GUI selection."""
+    project, design = _active_selection(native, requested, wanted)
+    if project is None or design is None or design.GetDesignType() != "HFSS":
+        raise ValueError("Select an existing active HFSS design in AEDT first")
+    directory = project.GetPath()
+    if not directory or not Path(directory).is_absolute():
+        raise ValueError("Cannot verify the active project's location")
+    path = (Path(directory) / (project.GetName() + ".aedt")).resolve()
+    if not path.is_file():
+        raise ValueError("Cannot verify the active HFSS project file")
+    return str(path)
+
+
 def _list_designs(native, requested):
     # Desktop.design_list(name) uses SetActiveProject. Enumerate existing handles instead.
     projects = native.GetProjects() or ()
@@ -147,9 +176,14 @@ def _image(path, render):
         return data
 
 
+def needs_report_creation(args, *, image_only=True):
+    return bool(args.get("report_specs") or args.get("keep_report")
+                or (image_only and not args.get("report_name")))
+
+
 def _report(design, args, image_only):
     name = args.get("report_name")
-    if args.get("report_specs") or args.get("keep_report") or (image_only and not name):
+    if needs_report_creation(args, image_only=image_only):
         raise ValueError("Read-only access requires an existing report_name, without report_specs or keep_report")
     setup = design.GetModule("ReportSetup")
     names = _names(setup.GetAllReportNames())
@@ -219,14 +253,9 @@ def read_existing(native, *, pid: int, port: int | None, version: str, target: A
             return {**result, "open_projects": names, "count": len(names)}
         if command == "list_designs":
             return {**result, **_list_designs(native, requested)}
-        project = native.GetActiveProject()
-        if not _matches(project, requested):
-            raise ValueError("Select the requested active project in AEDT first")
-        design = project.GetActiveDesign() if project is not None else None
+        project, design = _active_selection(native, requested, wanted)
         project_name = project.GetName() if project is not None else None
-        design_name = design.GetName() if design is not None else None
-        if wanted and wanted != design_name:
-            raise ValueError("Select the requested active design in AEDT first")
+        design_name = _design_name(design)
         result.update(active_project=project_name, active_design=design_name)
         if command in {"connect_to_aedt", "ping", "project_info"}:
             if command == "project_info":

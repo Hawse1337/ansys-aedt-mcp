@@ -99,7 +99,7 @@ def run_request_line(
         result = backend.execute(request.target, request.command, request.arguments)
         return WorkerResponse.success(request.request_id, result), 0
     except BackendCommandError as exc:
-        return WorkerResponse.failure(request.request_id, "invalid_command", str(exc)), 1
+        return WorkerResponse.failure(request.request_id, exc.code, str(exc)), 1
     except Exception as exc:
         return WorkerResponse.failure(request.request_id, "backend_error", str(exc)), 1
 

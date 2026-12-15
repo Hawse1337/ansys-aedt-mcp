@@ -19,7 +19,7 @@ from aedt_guard.builders import (
     validate_params,
 )
 from aedt_target import AedtTarget
-from pyaedt_capabilities import OfficialCapabilities
+from pyaedt_capabilities import CapabilityError, OfficialCapabilities
 
 
 def _entry(tmp_path: Path, body: str = "def run(port=None, project=None, outdir=None, theta_deg=0, family=None):\n"
@@ -89,7 +89,7 @@ def test_backend_runs_approved_builder_without_arbitrary_code_gate(tmp_path: Pat
     outdir.mkdir()
     desktop = SimpleNamespace(
         port=5555,
-        odesktop=object(),
+        odesktop=SimpleNamespace(GetProjectList=lambda: []),
         project_file=None,
         active_project_name=None,
     )
@@ -130,7 +130,7 @@ def test_backend_keeps_numerical_plan_separate_from_builder_artifacts(tmp_path, 
     outdir = tmp_path / "artifacts"
     outdir.mkdir()
     result = OfficialCapabilities()._run_approved_builder(
-        SimpleNamespace(port=5555),
+        SimpleNamespace(port=5555, odesktop=SimpleNamespace(GetProjectList=lambda: [])),
         AedtTarget(kind="port", value=5555),
         {
             "builder_id": "demo",
@@ -144,6 +144,125 @@ def test_backend_keeps_numerical_plan_separate_from_builder_artifacts(tmp_path, 
     assert result["evidence_kind"] == "computed_plan"
     assert result["result"] == {"numerical_plan": {"metrics": {"angle": 20.0}, "saved": None}}
     assert "metrics" not in result and "saved" not in result
+
+
+@pytest.fixture
+def checked_builder(tmp_path, monkeypatch):
+    marker = tmp_path / "module_loaded"
+    entry = _entry(tmp_path, (
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).touch()\n"
+        "def run(**kwargs):\n"
+        "    return {'ok': True}\n"
+    ))
+    allowlist = tmp_path / "builders.json"
+    allowlist.write_text(json.dumps(_allowlist(entry)), encoding="utf-8")
+    monkeypatch.setenv("AEDT_GUARD_BUILDERS", str(allowlist))
+    project = tmp_path / "work" / "copy.aedt"
+    project.parent.mkdir()
+    project.touch()
+    outdir = tmp_path / "artifacts"
+    outdir.mkdir()
+    paths = {"copy": str(project.parent), "result": str(outdir / "sub")}
+
+    def handle(name):
+        return SimpleNamespace(GetName=lambda: name, GetPath=lambda: paths[name])
+
+    native = SimpleNamespace(
+        GetProjectList=lambda: list(paths),
+        GetProjects=lambda: [handle(name) for name in paths],
+        GetActiveProject=lambda: handle("copy"),
+    )
+    desktop = SimpleNamespace(port=5555, odesktop=native,
+                              project_path=lambda name: pytest.fail("would change the active project"))
+
+    def run():
+        return OfficialCapabilities()._run_approved_builder(
+            desktop, AedtTarget(kind="port", value=5555),
+            {"builder_id": "demo", "params": {"theta_deg": 20, "family": "A"},
+             "project_path": str(project), "outdir": str(outdir)}, {},
+        )
+
+    return SimpleNamespace(run=run, paths=paths, marker=marker, native=native, desktop=desktop)
+
+
+def test_builder_rejects_unrelated_inactive_project_before_module_load(checked_builder, tmp_path):
+    b = checked_builder
+    b.paths["original"] = str(tmp_path / "artifacts-old")
+    with pytest.raises(CapabilityError, match="preflight.*outside the approved roots.*omit pid/port"):
+        b.run()
+    assert not b.marker.exists()
+
+
+def test_mcp_builder_preflight_reports_refused_without_running_or_closing(checked_builder, tmp_path, monkeypatch):
+    import asyncio
+
+    import mcp_server
+    from pyaedt_backend import PyAedtBackend
+    from pyaedt_worker import run_request_line
+    from worker_client import WorkerRemoteError
+    from worker_protocol import WorkerRequest
+
+    b = checked_builder
+    b.paths["copy"] = str(tmp_path / "artifacts")
+    b.paths["original"] = str(tmp_path / "work")
+    broker = PyAedtBackend(desktop_factory=lambda **kwargs: b.desktop)
+    provenance = tmp_path / "runs.jsonl"
+    monkeypatch.setenv("AEDT_OPTIMIZATION_PROVENANCE", str(provenance))
+
+    async def execute(target, command, arguments, timeout):
+        assert command == "run_approved_builder"
+        request = WorkerRequest.create(command, target, arguments, timeout)
+        response, _ = run_request_line(request.to_json(), backend_factory=lambda: broker)
+        if not response.ok:
+            raise WorkerRemoteError(**response.error)
+        return response.result
+
+    monkeypatch.setattr(mcp_server.worker_client, "execute_async", execute)
+    monkeypatch.setattr(mcp_server, "disconnect_from_aedt", lambda **kw: pytest.fail("closed user's desktop"))
+    result = asyncio.run(mcp_server.run_approved_builder(
+        builder_id="demo", project_path=str(tmp_path / "work" / "copy.aedt"),
+        outdir=str(tmp_path / "artifacts"), params={"theta_deg": 20, "family": "A"}, port=5555,
+    ))
+    assert result["refused"] and not result["executed"]
+    assert result["reason_code"] == "BUILDER_PROJECT_PREFLIGHT"
+    assert "original" in result["reason"] and "omit pid/port" in result["reason"]
+    assert json.loads(provenance.read_text(encoding="utf-8").splitlines()[-1])["status"] == "refused"
+    assert not b.marker.exists()
+
+
+@pytest.mark.parametrize("problem", ["unsaved", "missing", "unknown"])
+def test_builder_refuses_unverifiable_inventory_before_module_load(checked_builder, problem):
+    b = checked_builder
+    if problem == "unsaved":
+        b.paths["result"] = ""
+    elif problem == "missing":
+        b.native.GetProjects = lambda: [b.native.GetActiveProject()]
+    else:
+        b.native.GetProjectList = lambda: None
+    with pytest.raises(CapabilityError, match="preflight"):
+        b.run()
+    assert not b.marker.exists()
+
+
+def test_builder_checks_all_projects_without_switching(checked_builder):
+    b = checked_builder
+    assert b.run()["result"] == {"ok": True}
+    assert b.marker.exists()
+
+
+def test_builder_still_checks_newly_opened_projects_after_execution(checked_builder, tmp_path):
+    b = checked_builder
+
+    def names():
+        if b.marker.exists():
+            b.paths["outside"] = str(tmp_path / "other")
+        return list(b.paths)
+
+    b.native.GetProjectList = names
+    with pytest.raises(CapabilityError, match="postflight.*outside the approved roots"):
+        b.run()
+    assert b.marker.exists()
 
 
 def test_mcp_tool_refuses_when_hash_changed(tmp_path: Path, monkeypatch):

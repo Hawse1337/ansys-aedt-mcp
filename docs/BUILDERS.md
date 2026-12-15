@@ -64,8 +64,11 @@ run_approved_builder(
 - The builder entrypoint receives `port`, `project` (working copy) and `outdir`, plus the validated
   parameters. It must return a JSON-serializable dict.
 - Every run is audited (`run_approved_builder`, builder id, param digest, refusal/success).
-- The attach-only wrapper stays active while the builder executes; the active project must remain
-  inside the working/output roots.
+- The worker checks every open project before loading the script and again after the builder
+  returns. All paths must be verifiable and inside this run's working or output directory.
+  A preflight refusal returns `reason_code="BUILDER_PROJECT_PREFLIGHT"` and `executed=false`.
+  Leave the original window open and choose an empty desktop or omit both PID and port.
+  A postflight error means the builder already ran. Inspect its outputs before retrying.
 
 ## Windows GUI (recommended)
 
@@ -339,8 +342,11 @@ deferred until the task-mode rules are agreed.
 
 ## Native report-image export (no allowlist approval)
 
-`export_report_image` is a fixed, read-only guard tool for the common "copy the
-AEDT report image" request:
+`export_report_image` exports native JPG images from solved data. An adopted window with
+read-only access can export saved reports by `report_name`. An idle guarded gRPC window
+can also create plots with `report_specs` or `plots` on the active HFSS design. Choose unused
+report names and fresh local image paths. Only a successful export with `keep_report=True`
+retains the new base report. Temporary overlay reports are removed.
 
 ```python
 export_report_image(
@@ -371,8 +377,7 @@ Passing `report_name` exports the saved report exactly as configured, which is
 the right path for a dual-trace Radiation Pattern such as `Gain Plot1`. When
 `report_name` is set, `plots` is ignored.
 
-It opens the solved project, creates the requested native reports and removes
-them again before returning:
+The presets create the following native reports and remove them after export by default.
 
 - 3D: `3D Polar Plot`;
 - E-plane: dB-radial `Radiation Pattern`;

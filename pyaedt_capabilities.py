@@ -41,6 +41,48 @@ class CapabilityError(ValueError):
     pass
 
 
+class BuilderPreflightError(CapabilityError):
+    """The approved module has not executed any code."""
+
+
+def _check_builder_projects(desktop, roots: tuple[Path, ...], *, before: bool) -> None:
+    """Inspect all open projects without activating any of them via Desktop.project_path."""
+    phase = "preflight" if before else "postflight"
+    error = BuilderPreflightError if before else CapabilityError
+    hint = (
+        "Builder was not started. Leave this window open and omit pid/port for a new managed "
+        "session, or select an empty desktop."
+        if before else "Builder already ran. Inspect the results before retrying."
+    )
+    try:
+        native = desktop.odesktop
+        names = native.GetProjectList()
+        if names is None:
+            raise ValueError("project list unavailable")
+        names = [names] if isinstance(names, str) else list(names)
+        if not names:
+            return
+        projects = list(native.GetProjects())
+        if sorted(p.GetName() for p in projects) != sorted(names):
+            raise ValueError("open project list changed or is incomplete")
+        for project in projects:
+            path = project.GetPath()
+            if not path or not Path(path).is_absolute():
+                raise ValueError(f"{project.GetName()} has no verifiable absolute path")
+            directory = Path(path).resolve()
+            if not any(directory.is_relative_to(root) for root in roots):
+                raise error(
+                    f"approved builder {phase}: {project.GetName()} is outside the approved roots "
+                    f"({directory}). {hint}"
+                )
+    except CapabilityError:
+        raise
+    except Exception as exc:
+        raise error(
+            f"approved builder {phase}: cannot verify all open projects ({exc}). {hint}"
+        ) from exc
+
+
 def _check_export_destination(path: Path) -> None:
     if any(part.lower().endswith((".aedt", ".aedt.lock", ".aedt.auto", ".aedtresults", ".aedb"))
            for part in path.parts):
@@ -825,8 +867,8 @@ class OfficialCapabilities:
 
         The worker loads the allowlist itself, reads the approved script bytes once, hashes those
         exact bytes and executes the compiled module; the caller cannot supply script path, hash or
-        entrypoint. During execution the attach-only wrapper stays active, and the active project
-        must remain inside the approved working/output roots.
+        entrypoint. The attach-only wrapper includes module loading. Check all open projects
+        against the working/output roots before loading and again after the entrypoint returns.
         """
         import contextlib
         import types
@@ -854,14 +896,7 @@ class OfficialCapabilities:
                 "builder script bytes changed after allowlist verification (expected %s, actual %s)"
                 % (entry["sha256"], actual)
             )
-        module = types.ModuleType("guard_approved_builder")
-        module.__file__ = str(script)
-        exec(compile(data, str(script), "exec"), module.__dict__)  # noqa: S102 - allowlisted bytes
-        entrypoint = entry["entrypoint"]
-        function = getattr(module, entrypoint, None)
-        if not callable(function):
-            raise CapabilityError("approved builder entrypoint is not callable: %s" % entrypoint)
-
+        roots = (Path(project).resolve().parent, Path(outdir).resolve())
         wrapper = contextlib.nullcontext()
         if hasattr(desktop, "is_grpc_api"):
             if not desktop.is_grpc_api:
@@ -887,7 +922,15 @@ class OfficialCapabilities:
         stdout = StringIO()
         stderr = StringIO()
         with wrapper:
+            _check_builder_projects(desktop, roots, before=True)
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                module = types.ModuleType("guard_approved_builder")
+                module.__file__ = str(script)
+                exec(compile(data, str(script), "exec"), module.__dict__)  # noqa: S102 - allowlisted bytes
+                entrypoint = entry["entrypoint"]
+                function = getattr(module, entrypoint, None)
+                if not callable(function):
+                    raise CapabilityError("approved builder entrypoint is not callable: %s" % entrypoint)
                 result = function(
                     port=getattr(desktop, "port", None),
                     project=project,
@@ -895,48 +938,7 @@ class OfficialCapabilities:
                     **params,
                 )
 
-        # The build must not have attached/opened a project outside the working/output roots.
-        active_path = None
-        try:
-            getter = getattr(desktop, "active_project_name", None)
-            name = getter() if callable(getter) else getter
-            path_getter = getattr(desktop, "project_path", None)
-            if name and callable(path_getter):
-                active_path = path_getter(name)
-        except Exception:  # noqa: BLE001 - post-check is best effort on vendor quirks
-            active_path = None
-        allowed_dirs = [Path(project).resolve().parent, Path(outdir).resolve()]
-
-        def _contained(candidate: str | None) -> bool:
-            if not candidate:
-                return True
-            try:
-                resolved = Path(str(candidate)).resolve()
-            except OSError:
-                return False
-            return any(resolved == root or root in resolved.parents for root in allowed_dirs)
-
-        if active_path and not _contained(active_path):
-            raise CapabilityError(
-                "approved builder opened a project outside the approved roots: %s" % active_path
-            )
-        # A builder can open more than one project; verify every open project path, not only active.
-        try:
-            names = getattr(desktop, "project_list", None)
-            names = names() if callable(names) else names
-            path_getter = getattr(desktop, "project_path", None)
-            if isinstance(names, (list, tuple)) and callable(path_getter):
-                for name in names:
-                    candidate = path_getter(name)
-                    if not _contained(candidate):
-                        raise CapabilityError(
-                            "approved builder has a project open outside the approved roots: %s"
-                            % candidate
-                        )
-        except CapabilityError:
-            raise
-        except Exception:  # noqa: BLE001 - vendor quirks; active-project check still applies
-            pass
+            _check_builder_projects(desktop, roots, before=False)
 
         response = {
             "target": self._target(target),

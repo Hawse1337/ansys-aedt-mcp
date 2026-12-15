@@ -50,7 +50,7 @@ from aedt_installation import check_aedt_installation
 from aedt_launcher import AedtLauncher
 from aedt_target import AedtTarget
 from session_discovery import SessionDiscovery
-from worker_client import WorkerClient
+from worker_client import WorkerClient, WorkerRemoteError
 from maxwell_tools import register_maxwell_tools
 
 AEDTAppType = Literal[
@@ -960,9 +960,10 @@ async def run_approved_builder(
     the approved entry; the agent supplies only validated primitive parameters. This is the
     autonomous path for repeated modelling runs: no per-run arbitrary-code opt-in is needed.
 
-    If no explicit PID/port is given the tool launches a managed AEDT session, which the caller can
-    reuse for subsequent builder/solve calls. The source project is copied to a uniquely named
-    working file under ``outdir/_work/<uuid>/`` so the original is never modified.
+    Omit PID/port to launch a managed session. An existing window must be empty or contain
+    only projects inside this run's working/output directories. If preflight returns
+    ``BUILDER_PROJECT_PREFLIGHT``, no script ran. Keep the user's window open and retry
+    on an empty desktop. The builder receives a uniquely named copy under ``outdir/_work/<uuid>/``.
 
     Optional provenance (``campaign_id``, ``campaign_dir``, ``candidate_id``, ``purpose``,
     ``source``, ``optimizer``) is recorded for the approver GUI and is never passed to the
@@ -1280,8 +1281,9 @@ async def run_approved_builder(
     except Exception as exc:  # noqa: BLE001 - report + cleanup
         if isinstance(exc, TimeoutError):
             retain_work = True
-        _record_provenance("failed", run_id=execution_id,
-                           error="%s: %s" % (type(exc).__name__, exc))
+        preflight = isinstance(exc, WorkerRemoteError) and exc.code == "builder_project_preflight"
+        provenance = _record_provenance("refused" if preflight else "failed", run_id=execution_id,
+                                        error="%s: %s" % (type(exc).__name__, exc))
         _audit_worker_call(
             "run_approved_builder", pid=pid, port=port,
             arguments=audit_args, outcome="refused",
@@ -1295,6 +1297,12 @@ async def run_approved_builder(
                 )
             except Exception:  # noqa: BLE001 - cleanup best effort; do not block the tool
                 pass
+        if preflight:
+            return {
+                "builder_id": builder_id, "run_id": execution_id, "executed": False, "refused": True,
+                "status": "preflight_refused", "reason_code": "BUILDER_PROJECT_PREFLIGHT",
+                "reason": exc.message, "provenance": provenance,
+            }
         raise
     finally:
         if not retain_work and work_dir is not None:
@@ -2142,18 +2150,17 @@ async def export_report_image(
 ) -> dict[str, Any]:
     """Export fixed AEDT-native report images (3D / E-plane / H-plane).
 
-    Read-only post-processing on an already-solved project: it opens the named
-    project/design, creates the requested native reports, exports JPG images
-    and removes the reports again. It never rebuilds, solves, saves or changes
-    geometry. ``frequency`` is a free string such as ``10GHz`` or ``12GHz``;
-    no builder/allowlist approval is involved.
+    Export JPGs from solved data without rebuilding, solving, saving or changing geometry.
+    On an adopted window, select the active HFSS project/design and a new local output path.
+    Read-only grants allow saved reports by name. Creating reports with ``report_specs``
+    or ``plots`` needs an idle guarded gRPC window and unused plot names.
+    ``frequency`` accepts a solved frequency such as ``10GHz``. No Builder approval is involved.
 
     Pass ``report_name`` to export an already-saved report (for example the
     operator's ``Gain Plot1`` with its 5-degree sampling, dual traces and axes)
     exactly as saved. When ``report_name`` is set, ``plots`` is ignored.
 
-    ``report_specs`` is the read-only escape hatch for native report freedom:
-    each object supplies the AEDT report fields (``name``, ``expressions``,
+    Each ``report_specs`` object supplies the AEDT report fields (``name``, ``expressions``,
     ``report_category``, ``plot_type``, ``setup_sweep_name``, ``variations``,
     ``primary_sweep_variable``, optional ``secondary_sweep_variable`` and
     ``context``). It creates and exports native reports without arbitrary code

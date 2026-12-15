@@ -37,6 +37,11 @@
 
 接管返回 `access=read_only` 时，只可查询工程、读取已有报告等。通过 gRPC 核验且确认空闲的窗口可返回 `access=guarded`，仍须遵守原有建模和求解审批规则。共用同一守卫状态目录的同一 Windows 用户会话可复用授权，直到解除接管或该 AEDT 进程退出。
 
+接管窗口时还有两点需要注意。
+
+- **导出报表图片**。窗口空闲且授权为 `guarded` 时，`export_report_image` 可以在当前 HFSS 设计上使用 `report_specs` 或 `plots`。请使用未占用的报表名和新的本地输出路径。默认导出后移除临时报表，`keep_report=True` 可保留成功导出的主报表。已有报表请直接传 `report_name`。
+- **运行 Builder**。加载脚本前会检查窗口中的所有工程。若有工程位于本次工作目录和输出目录之外，或无法核实路径，会返回 `BUILDER_PROJECT_PREFLIGHT` 和 `executed=false`。保留原窗口，改用空闲的空窗口，或省略 `pid` 和 `port` 让 MCP 启动独立会话即可。
+
 配套 Aster 支持 `aster session list`、`aster session adopt --pid <PID>` 和 `aster session release --pid <PID>`。请把 `<PID>` 替换为用户选中的进程号。
 
 ## 架构

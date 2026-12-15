@@ -7,12 +7,14 @@ from contextlib import contextmanager
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from aedt_target import AedtTarget
 from maxwell_capabilities import MAXWELL_COMMANDS, MaxwellCapabilities
 from pyaedt_capabilities import (
     OFFICIAL_BACKEND_COMMANDS,
+    BuilderPreflightError,
     CapabilityError,
     OfficialCapabilities,
     require_idle_desktop,
@@ -20,7 +22,9 @@ from pyaedt_capabilities import (
 
 
 class BackendCommandError(ValueError):
-    pass
+    def __init__(self, message, *, code="invalid_command"):
+        super().__init__(message)
+        self.code = code
 
 
 _DESKTOP_COMMANDS = {
@@ -649,6 +653,8 @@ class PyAedtBackend:
                         self._bound_target or target
                     ),
                 )
+            except BuilderPreflightError as exc:
+                raise BackendCommandError(str(exc), code="builder_project_preflight") from exc
             except CapabilityError as exc:
                 raise BackendCommandError(str(exc)) from exc
             if command == "open_project" and isinstance(result, Mapping):
@@ -876,9 +882,21 @@ class PyAedtBackend:
             design_name = _required_text(arguments, "design_name")
         raw_project_name = project_name
         self._desktop_for(target)
-        project_name = self._resolve_project_argument(self._desktop, project_name)
-        if self._real_aedt and (command == "export_report_image" or
-                                (command == "export_farfield_report" and arguments.get("read_solution_data"))):
+        borrowed_image = self._adopted is not None and command == "export_report_image"
+        if borrowed_image:
+            from aedt_guard.existing_desktop import active_hfss_path
+
+            # Desktop.project_path / design_list can change the operator's active project.
+            try:
+                project_name = active_hfss_path(self._borrowed_native, project_name, design_name)
+            except Exception as exc:
+                raise BackendCommandError(f"Cannot verify the active HFSS design: {exc}") from exc
+        else:
+            project_name = self._resolve_project_argument(self._desktop, project_name)
+        if self._real_aedt and not borrowed_image and (
+            command == "export_report_image" or
+            (command == "export_farfield_report" and arguments.get("read_solution_data"))
+        ):
             # Hfss(project=..., design=...) can silently insert a missing design.
             # Only construct the client after verifying a pre-existing, open design.
             name = Path(project_name).stem if str(project_name).lower().endswith(".aedt") else project_name
@@ -1479,12 +1497,18 @@ class PyAedtBackend:
     ) -> dict[str, Any]:
         """Export fixed AEDT-native report images (3D/E/H) from solved data.
 
-        This is a read-only post-processing capability with a fixed API: it does
-        not execute arbitrary user code, rebuild geometry, solve anything or save
-        the project. Reports that this tool creates are removed afterwards.
+        This fixed API never executes arbitrary code, rebuilds geometry, solves or saves
+        the project. Created reports are temporary unless explicitly kept.
         """
         setup_name = _optional_text(arguments, "setup_name") or "Setup1"
         out_dir = Path(_required_text(arguments, "output_dir")).expanduser()
+        borrowed = getattr(self, "_adopted", None) is not None
+        if borrowed:
+            from aedt_guard.existing_desktop import _destination
+            from aedt_guard.saved_fields import _publish
+
+            if not out_dir.exists():
+                _destination(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         frequency = _optional_text(arguments, "frequency") or "10GHz"
         if frequency and frequency[0].isdigit() and "ghz" not in frequency.lower():
@@ -1510,6 +1534,52 @@ class PyAedtBackend:
             raise BackendCommandError("report-image export unavailable (no post processor)")
         raw_specs = arguments.get("report_specs")
         keep_report = bool(arguments.get("keep_report", False))
+
+        def _create_image_report(kwargs):
+            # A user-owned design may already contain plots called "PE_10", etc.
+            # Never style, paste into or delete one of these, even if AEDT aliases a name.
+            existing = set()
+            if borrowed:
+                names = app.odesign.GetModule("ReportSetup").GetAllReportNames()
+                if names is None:
+                    raise BackendCommandError("Cannot verify existing report names")
+                if isinstance(names, str):
+                    names = [names]
+                existing = {n.casefold() for n in names}
+                if kwargs["plot_name"].casefold() in existing:
+                    raise BackendCommandError(
+                        f"Report {kwargs['plot_name']!r} already exists. Choose a new name or "
+                        "export the saved report with report_name"
+                    )
+            report = post.create_report(**kwargs)
+            if not report:
+                raise BackendCommandError("create_report returned False")
+            actual = _resolve_report_name(report)
+            if actual.casefold() in existing:
+                raise BackendCommandError(f"AEDT returned an existing report {actual!r}")
+            return report, actual
+
+        def _export_new_image(name, actual):
+            # PyAEDT can return True even when AEDT never wrote an image. Stage the
+            # actual plot name in isolation so a previous run cannot count as success.
+            if not actual or any(c in actual for c in '\\/:*?"<>|'):
+                raise BackendCommandError("AEDT returned an invalid plot filename")
+            destination = out_dir / (name + ".jpg")
+            if borrowed:
+                _destination(destination)
+            with TemporaryDirectory(dir=out_dir) as stage:
+                image = Path(stage) / (actual + ".jpg")
+                exported = post.export_report_to_jpg(
+                    stage + os.sep, actual, width=width, height=height, image_format="jpg",
+                )
+                if exported is False or not image.is_file() or not image.stat().st_size:
+                    raise BackendCommandError(f"No image was exported for {actual!r}")
+                if borrowed:
+                    _publish(image, destination)
+                else:
+                    image.replace(destination)
+            return destination, exported
+
         if raw_specs:
             if not isinstance(raw_specs, (list, tuple)) or len(raw_specs) > 25:
                 raise BackendCommandError("report_specs must be a list of at most 25 objects")
@@ -1568,11 +1638,9 @@ class PyAedtBackend:
                                 "overlay_specs[%d] is not an object" % overlay_index
                             )
                     kwargs = _custom_kwargs(spec, name)
-                    rep = post.create_report(**kwargs)
-                    if not rep:
-                        raise BackendCommandError("create_report returned False")
-                    actual_report_name = _resolve_report_name(rep)
+                    rep, actual_report_name = _create_image_report(kwargs)
                     overlay_names: list[str] = []
+                    keep_base = False
                     try:
                         for overlay_index, overlay in enumerate(overlay_specs):
                             overlay_name = _optional_text(overlay, "name")
@@ -1582,13 +1650,7 @@ class PyAedtBackend:
                                     "overlay_specs[%d] has an invalid name" % overlay_index
                                 )
                             overlay_kwargs = _custom_kwargs(overlay, overlay_name)
-                            overlay_rep = post.create_report(**overlay_kwargs)
-                            if not overlay_rep:
-                                raise BackendCommandError(
-                                    "overlay_specs[%d] create_report returned False"
-                                    % overlay_index
-                                )
-                            overlay_actual = _resolve_report_name(overlay_rep)
+                            _, overlay_actual = _create_image_report(overlay_kwargs)
                             overlay_names.append(overlay_actual)
                             report_setup = getattr(post, "oreportsetup", None)
                             if report_setup is None:
@@ -1624,15 +1686,12 @@ class PyAedtBackend:
                             str(getattr(trace, "name", ""))
                             for trace in list(getattr(rep, "traces", []) or [])
                         ]
-                        target_path = out_dir / (name + ".jpg")
-                        exported = post.export_report_to_jpg(
-                            str(out_dir) + "\\", actual_report_name,
-                            width=width, height=height, image_format="jpg",
-                        )
+                        target_path, exported = _export_new_image(name, actual_report_name)
+                        keep_base = keep_report
                     finally:
                         for overlay_name in overlay_names:
                             _drop_report(post, overlay_name)
-                        if not keep_report:
+                        if not keep_base:
                             _drop_report(post, actual_report_name)
                     files_custom[name] = {
                         "path": str(target_path),
@@ -1722,22 +1781,19 @@ class PyAedtBackend:
                 }
                 if secondary:
                     kwargs["secondary_sweep_variable"] = secondary
-                rep = post.create_report(**kwargs)
-                if not rep:
-                    raise RuntimeError("create_report returned False")
-                report_name = _resolve_report_name(rep)
-                target_path = out_dir / (name + ".jpg")
+                _, report_name = _create_image_report(kwargs)
+                keep_base = False
                 try:
-                    exported = post.export_report_to_jpg(
-                        str(out_dir) + "\\", report_name,
-                        width=width, height=height, image_format="jpg",
-                    )
+                    target_path, exported = _export_new_image(name, report_name)
+                    keep_base = keep_report
                 finally:
-                    _drop_report(post, report_name)
+                    if not keep_base:
+                        _drop_report(post, report_name)
                 files[name] = {
                     "path": str(target_path),
                     "exists": target_path.is_file(),
                     "export_returned": str(exported)[:300],
+                    "kept_report": report_name if keep_report else None,
                 }
             except Exception as exc:  # noqa: BLE001 - report every plot independently
                 errors.append("%s: %s: %s" % (name, type(exc).__name__, str(exc)[:300]))
@@ -1781,7 +1837,7 @@ class PyAedtBackend:
             "plots": sorted(plots),
             "files": files,
             "errors": errors,
-            "read_only": True,
+            "read_only": not keep_report,
         }
 
     def _export_snapshot(

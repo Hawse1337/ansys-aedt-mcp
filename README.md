@@ -141,10 +141,10 @@ GUI v1.4 adds request supersede/reconciliation, atomic hash+schema approval and 
 for **低风险自动批准** (off by default; strict static policy, audit-only, not an OS sandbox). See
 [docs/BUILDERS.md](docs/BUILDERS.md#request-supersede-and-reconciliation-v1.4).
 
-Basic native report images now have a fixed read-only tool, `export_report_image`
-(`3d` / `e` / `h`, arbitrary solved frequency and image size; `report_name` for an existing
-saved report). It does not rebuild or solve and does not require a builder/allowlist approval;
-changing frequency is just an argument. See
+Use `export_report_image` to export an existing plot by `report_name`. On an idle adopted
+window with `access=guarded`, you can also generate temporary plots using `report_specs`
+or the `3d`, `e` and `h` presets for the active HFSS design. No solve or builder approval
+is needed. See
 [docs/BUILDERS.md](docs/BUILDERS.md#native-report-image-export-no-allowlist-approval).
 
 Approval requests now run a mandatory server-side preflight (compile, `run()` argument vs
