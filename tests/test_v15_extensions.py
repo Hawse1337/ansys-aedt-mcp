@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -260,6 +261,32 @@ class BackendV15Tests(unittest.TestCase):
 class AnalyzeEvidenceFieldsTests(unittest.TestCase):
     """The analyze payload keeps its old keys and adds exactly two evidence keys."""
 
+    def test_blocking_solve_cannot_change_pre_submission_evidence(self):
+        app = FakeApp(solved=False)
+        app.design_type = "HFSS"
+
+        def finish(**settings):
+            self.assertTrue(settings["blocking"])
+            app.setup_objs[0]._is_solved = True
+            return True
+
+        app.analyze_setup = finish
+        capabilities = OfficialCapabilities(
+            app_resolver=lambda **kwargs: app,
+            app_class_resolver=lambda app_type: None, log_file_resolver=lambda: "",
+        )
+        def desktop(**kwargs):
+            result = FakeDesktop(**kwargs)
+            result.aedt_version_id = "2023.1"
+            return result
+
+        backend = PyAedtBackend(desktop_factory=desktop, official_capabilities=capabilities)
+        result = backend.execute(AedtTarget("port", 50051), "analyze_design",
+                                 {"project_name": "P", "design_name": "D", "setup_name": "Setup1"})
+        self.assertTrue(result["started"])
+        self.assertTrue(app.setup_objs[0].is_solved)
+        self.assertIs(result["solution_data_present_before_submit"], False)
+
     def test_analyze_adds_only_evidence_fields(self):
         class SolvedSetup:
             name = "Setup1"
@@ -323,6 +350,7 @@ class WorkerFlushTests(unittest.TestCase):
         self.assertTrue(err_mock.flush.called)
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class McpBlockingTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(

@@ -166,6 +166,9 @@ def validate_spec(spec: dict[str, Any]) -> list[str]:
     if not isinstance(policy, dict):
         problems.append("execution_policy must be an object")
     else:
+        memory = policy.get("estimated_memory_gb")
+        if memory is not None and (type(memory) not in (float, int) or not 0.5 <= memory <= 65536):
+            problems.append("execution_policy.estimated_memory_gb must be 0.5..65536 GiB")
         for key in ("max_run_minutes", "blocking_timeout_s"):
             value = policy.get(key, DEFAULT_EXECUTION_POLICY[key])
             if not isinstance(value, (int, float)) or value <= 0:

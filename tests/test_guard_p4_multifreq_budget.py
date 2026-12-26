@@ -8,6 +8,7 @@ os.environ.setdefault("AEDT_GUARD_NO_DAEMON", "1")
 import tempfile
 import time
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -215,6 +216,7 @@ class BudgetTests(unittest.TestCase):
             self.assertIn("BUDGET_EXCEEDED", log[-1]["error"])
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class MultiFrequencyToolTests(unittest.TestCase):
     def setUp(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"

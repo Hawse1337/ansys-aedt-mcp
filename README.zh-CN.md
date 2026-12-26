@@ -2,7 +2,7 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
-**[下载 Windows 版 AEDT Builder Approver 1.8.6](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/AEDT.Builder.Approver.exe)** · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.6)
+**[下载 Windows 版 AEDT Builder Approver 1.8.7](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/AEDT.Builder.Approver.exe)** · [并行仿真](#并行仿真) · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.7)
 
 按 Ctrl+F 搜索 Builder、申请原因或来源。双击待审批项进入审查，点击“展开”阅读完整说明。在审批历史中可按处理状态筛选。按 F1 查看全部快捷键。更新桌面端时，先退出旧版审批程序，再打开新版。AEDT 窗口可以保持打开。
 
@@ -60,15 +60,21 @@ AEDT 2026 R1 的 gRPC 会话要求客户端持续存在；如果每条命令后�
 
 ## 安装
 
-使用 Python 3.10 或更高版本：
+使用 Python 3.12 或更高版本：
 
 ```powershell
-py -3.10 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-项目固定使用 PyAEDT 1.10.0（当前稳定版，见 [官方文档](https://aedt.docs.pyansys.com/version/stable/index.html)）。使用 `launch_aedt` 时，`AEDT_INSTALL_DIR` 必须指向包含 `ansysedt.exe` 的目录。
+项目固定使用 [PyAEDT 1.12.0](https://github.com/ansys/pyaedt/releases/tag/v1.12.0)。使用 `launch_aedt` 时，`AEDT_INSTALL_DIR` 必须指向包含 `ansysedt.exe` 的目录。[官方 MCP](https://github.com/ansys/pyaedt-mcp/releases/tag/v0.6.3) 与本项目的 Python 包同名，请安装到独立环境。审批、优化和求解继续使用本项目入口。
+
+## 并行仿真
+
+在审批软件按 **Ctrl+4** 打开「仿真调度」。初始为串行。根据许可和历史峰值填写并发上限、默认核数、CPU 阈值、系统预留内存和单任务内存，勾选「允许并发」并点击「应用设置」。勾选「暂停新任务」可以停止派单，已启动的求解继续运行。
+
+AI 通过 `get_resource_status` 读取可用名额。每个任务使用独立的空闲托管窗口和工程副本。Aster 粗筛可用 `search screen ... --parallel-pids PID1 PID2`。多账户共享、异常处理和官方 MCP 安装见[调度说明](docs/RESOURCE_SCHEDULING.md)。
 
 ## MCP 配置
 

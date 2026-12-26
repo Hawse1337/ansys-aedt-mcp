@@ -1,6 +1,6 @@
 """Run tokens for the enforcement layer (P3).
 
-A token authorises exactly one (project, design, setup) analysis for one run.
+A token binds a run to one project, one design and its explicitly named setups.
 It is a small JSON file inside the campaign directory, signed with an HMAC key
 that also lives in the campaign directory. This is not a security boundary
 against a hostile local user (who could forge everything); it is a boundary
@@ -63,6 +63,22 @@ def campaign_root_for_token(token_path: str | Path) -> Path:
     return root
 
 
+def validate_setup_scope(setup: str, extra_setups: list[str] | None = None) -> list[str]:
+    """Return a copy of the additional setup names, never a pattern or a wildcard."""
+    if extra_setups is not None and not isinstance(extra_setups, list):
+        raise TokenError("extra_setups must be a list of distinct setup names")
+    extras = list(extra_setups or [])
+    seen: set[str] = set()
+    for name in [setup, *extras]:
+        if (not isinstance(name, str) or not name or name != name.strip()
+                or not name.isprintable() or "*" in name or "?" in name):
+            raise TokenError("setup names must be explicit, non-empty and free of wildcards")
+        if name in seen:
+            raise TokenError(f"duplicate setup name: {name!r}")
+        seen.add(name)
+    return extras
+
+
 def issue_token(
     campaign_dir: str | Path,
     *,
@@ -70,14 +86,17 @@ def issue_token(
     project: str,
     design: str,
     setup: str,
+    extra_setups: list[str] | None = None,
     ttl_s: float = 7200.0,
 ) -> Path:
+    extras = validate_setup_scope(setup, extra_setups)
     root = Path(campaign_dir)
     payload = {
         "run_id": str(run_id),
         "project": str(project),
         "design": str(design),
-        "setup": str(setup),
+        "setup": setup,
+        **({"extra_setups": extras} if extras else {}),
         "issued_utc": _now().isoformat(),
         "expires_utc": (_now() + timedelta(seconds=float(ttl_s))).isoformat(),
     }
@@ -125,6 +144,9 @@ def verify_token(
 ) -> dict[str, Any]:
     """Validate signature, expiry and identity of the requested analysis."""
     payload = read_token(token_path)
+    # Only the signed payload defines the authorised names. Legacy tokens
+    # have no extra_setups field and remain scoped to their original setup.
+    extras = validate_setup_scope(payload.get("setup"), payload.get("extra_setups"))
     checks = (("project", project), ("design", design), ("setup", setup))
     for field, requested in checks:
         if requested is None and payload.get(field) is not None:
@@ -132,7 +154,9 @@ def verify_token(
                 f"run token is scoped to {field}='{payload.get(field)}'; the caller must "
                 f"present the same {field} explicitly (omitting it is not a wildcard)"
             )
-        if requested is not None and str(payload.get(field)) != str(requested):
+        if field == "setup" and isinstance(requested, str) and requested in extras:
+            continue
+        if requested is not None and payload.get(field) != requested:
             raise TokenError(
                 f"run token authorises {field}='{payload.get(field)}', "
                 f"not '{requested}'"

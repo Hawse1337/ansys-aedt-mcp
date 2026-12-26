@@ -73,6 +73,9 @@ class Store:
         columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(runs)")}
         if "cache_key" not in columns:
             self.connection.execute("ALTER TABLE runs ADD COLUMN cache_key TEXT")
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS runs_lookup ON runs(project, cache_key, created_utc DESC)"
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -202,6 +205,16 @@ class Store:
             "value": row["value"],
             "params": json.loads(row["params_json"]),
         }
+
+    def pending_by_cache_key(self, project: str, cache_key: str) -> list[dict[str, Any]]:
+        """Return in-flight candidates for exact request matching under the campaign lock."""
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT run_id, artifact_dir, status FROM runs WHERE project=? AND cache_key=? "
+                "AND status NOT IN ('COMPLETED','FAILED','BUDGET_EXCEEDED','RECOVERY_REQUIRED') "
+                "ORDER BY created_utc DESC", (project, cache_key),
+            )
+            return [dict(row) for row in rows]
 
     def find_completed_by_cache_key(self, project: str, cache_key: str) -> dict[str, Any] | None:
         """Return the newest COMPLETED run with the same cache key, if any."""

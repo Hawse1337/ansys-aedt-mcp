@@ -6,8 +6,10 @@ import json
 import os
 os.environ.setdefault("AEDT_GUARD_NO_DAEMON", "1")
 import tempfile
+import threading
 import time
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -175,6 +177,7 @@ class GuardedRunnerTests(unittest.TestCase):
         store.close()
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class GuardedToolsTests(unittest.TestCase):
     def setUp(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"
@@ -297,6 +300,11 @@ class GuardedToolsTests(unittest.TestCase):
                 if status["terminal"]:
                     break
                 time.sleep(0.05)
+        # The terminal record is committed before the background worker closes SQLite.
+        for thread in threading.enumerate():
+            if thread.name == "guarded-" + submitted["run_id"]:
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
         self.assertEqual(status["status"], "COMPLETED", status)
         self.assertIn("s11", status["metrics"])
 

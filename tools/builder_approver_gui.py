@@ -40,6 +40,7 @@ from auto_approval import auto_approve_pending
 from notify import windows_toast
 from optimization_dialog import RunsDialog
 from optimization_view import is_optimizer_run, read_recent
+from resource_dashboard import ResourcePane
 from schema_editor import SchemaEditorDialog
 
 
@@ -186,9 +187,11 @@ class ApproverApp:
         self.inbox_view = RequestPane(self.pages, history=False, **pane_options)
         self.history_view = RequestPane(self.pages, history=True, **pane_options)
         self.editor = ttk.Frame(self.pages, padding=14, style="Card.TFrame")
+        self.resources = ResourcePane(self.pages, self.shell.subtitle)
         self.pages.add(self.inbox_view, text="待审批")
         self.pages.add(self.history_view, text="审批历史")
         self.pages.add(self.editor, text="Builder 审查")
+        self.pages.add(self.resources, text="仿真调度")
         self._build_editor()
         self.shell.select()
         self.pages.bind("<<NotebookTabChanged>>", self._on_tab_changed)
@@ -508,7 +511,9 @@ class ApproverApp:
     # ---- approval request inbox --------------------------------------
     def _on_tab_changed(self, _event=None) -> None:
         self.shell.select()
-        if self.pages.select() != str(self.editor):
+        scheduling = self.pages.select() == str(self.resources)
+        self.resources.set_active(scheduling)
+        if not scheduling and self.pages.select() != str(self.editor):
             self._refresh_pending_requests()
 
     def _refresh_pending_requests(self, *, reconciled: bool = False) -> None:
@@ -613,8 +618,8 @@ class ApproverApp:
         aster = sum(1 for row in self.optimization_rows if is_optimizer_run(row))
         manual = len(self.optimization_rows) - aster
         try:
-            self.shell.items[3].count = len(self.optimization_rows) or None
-            self.shell.items[3].paint()
+            self.shell.runs.count = len(self.optimization_rows) or None
+            self.shell.runs.paint()
             latest = self.optimization_rows[0] if self.optimization_rows else None
             if latest is None:
                 self.optimization_var.set("最近优化/建模运行：暂无")
@@ -633,6 +638,7 @@ class ApproverApp:
         return RunsDialog(self.root, self._refresh_optimization_runs)
 
     def _on_close(self) -> None:
+        self.resources.close()
         if self.watcher is not None:
             self.watcher.stop()
         for callback in (self._pending_refresh_after, self._optimization_after, self._auto_after):
@@ -1102,15 +1108,24 @@ def main() -> int:
         code = self_test(Path(args.allowlist))
         if args.report:
             try:
+                from aedt_guard.resources import resource_status
+                resources = resource_status()
                 allow = load_allowlist(Path(args.allowlist))
                 payload = {
                     "allowlist": args.allowlist,
                     "builders": sorted(allow.get("builders", {})),
+                    "resources": {key: resources[key] for key in (
+                        "physical_cores", "logical_cores", "total_memory_gb", "available_slots",
+                    )},
                     "exit": code,
                 }
                 Path(args.report).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    Path(args.report).write_text(json.dumps({"exit": 2, "error": repr(exc)}), encoding="utf-8")
+                except OSError:
+                    pass
+                return 2
         return code
     root = tk.Tk()
     try:

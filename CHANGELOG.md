@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.8.7 - 2026-12-27
+
+- Open **仿真调度** with **Ctrl+4** in the Windows approver to view queued and
+  running jobs, set CPU and memory limits, or pause new starts. Concurrency is
+  opt-in. Running jobs continue when the operator changes the policy.
+- Share a resource budget across approved Builders and guarded solves. MCP
+  clients can read available slots and waiting reasons with `get_resource_status`.
+  Use a separate managed desktop and project copy for each parallel worker.
+- Reuse duplicate submissions, check queued solve specifications again before
+  execution and prevent duplicate recovery. Validate additional Setup names
+  and preserve sweep and frequency settings during recovery.
+- Require Python 3.12 or newer in the 3.x series, PyAEDT 1.12.0 and psutil 6.1
+  or later below 8. Keep the official Ansys MCP in a separate environment.
+  See the [scheduling and upgrade guide](docs/RESOURCE_SCHEDULING.md).
+
 ## 1.8.6 - 2026-12-16
 
 - Show Aster campaigns waiting for approval, blocked by project preflight,

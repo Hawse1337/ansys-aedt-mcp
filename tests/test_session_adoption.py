@@ -527,10 +527,17 @@ def test_borrowed_attach_does_not_restore_window_or_launch(monkeypatch):
     class Desktop:
         def untouched(self):
             raise AssertionError("vendor launch or RestoreWindow")
-        _Desktop__init_desktop = _validate_port = _Desktop__initialize = untouched
+        _validate_port = _Desktop__initialize = untouched
         _Desktop__dispatch_win32 = _Desktop__run_student = check_starting_mode = untouched
+        def _Desktop__init_desktop(self):
+            if vendor.settings.restore_window_on_init:
+                self.odesktop.RestoreWindow()
+            self.aedt_version_id = self.odesktop.GetVersion()[:6]
 
-    vendor = SimpleNamespace(Desktop=Desktop, launch_aedt=Desktop.untouched)
+    vendor = SimpleNamespace(Desktop=Desktop, launch_aedt=Desktop.untouched,
+                             settings=SimpleNamespace(activate_on_init=True, restore_window_on_init=True,
+                                                      grpc_local=True, grpc_listen_all=False, remote_api=False,
+                                                      remote_rpc_session=None, use_lsf_scheduler=False))
     desktop = Desktop()
     desktop.new_desktop = False
     desktop.odesktop = SimpleNamespace(GetVersion=lambda: "2023.1.0", GetExeDir=lambda: "test")
@@ -539,8 +546,9 @@ def test_borrowed_attach_does_not_restore_window_or_launch(monkeypatch):
                                       grpc_port_hint=50113, borrowed=True):
         desktop.check_starting_mode()
         assert desktop._validate_port() == 50113
+        assert not vendor.settings.activate_on_init and not vendor.settings.restore_window_on_init
         desktop._Desktop__init_desktop()
         assert desktop.aedt_version_id == "2023.1"
         with pytest.raises(backend.BackendCommandError, match="launch"):
             vendor.launch_aedt()
-    assert Desktop._Desktop__init_desktop is Desktop.untouched
+    assert vendor.settings.activate_on_init and vendor.settings.restore_window_on_init

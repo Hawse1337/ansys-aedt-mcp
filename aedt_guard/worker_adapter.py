@@ -55,6 +55,27 @@ class GuardedAdapter:
         self.run_token = run_token
         self.solver_settings = solver_settings or {}
         self.client = client
+        self.solve_in_flight = False
+        self.allocated = False
+
+    def reserve_resources(self, spec, run_id, timeout_s):
+        """Admit before preflight, for both daemon and in-process execution."""
+        from .resources import Lease
+
+        policy = spec.get("execution_policy", {})
+        ticket = Lease(
+            f"{self.design_name} · {self.setup_name} · {run_id}",
+            pid=self.pid, port=self.port, key="guarded:" + run_id,
+            cores=self.solver_settings.get("total_cores"),
+            core_cap=policy.get("max_total_cores"),
+            memory_gb=policy.get("estimated_memory_gb"),
+            timeout_s=min(300, max(0, timeout_s)),
+        ).acquire()
+        self.allocated = ticket.enabled
+        if ticket.enabled and not self.solver_settings.get("total_cores"):
+            self.solver_settings = {**self.solver_settings, "total_cores": ticket.cores,
+                                    "effective": {"num_cores": ticket.cores, "num_tasks": 1}}
+        return ticket
 
     def _call(self, command: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from aedt_guard.audit import append_state_audit
@@ -73,6 +94,12 @@ class GuardedAdapter:
                 target, command, arguments, timeout=self.worker_timeout
             )
         except Exception as exc:  # noqa: BLE001 - audited then re-raised
+            # This verdict is emitted by the guard before calling Analyze.
+            # Transport errors and unknown failures must retain the reservation.
+            from worker_client import WorkerRemoteError
+            if (command == "analyze_design" and isinstance(exc, WorkerRemoteError)
+                    and exc.message.startswith("E_UNGUARDED_ANALYZE:")):
+                self.solve_in_flight = False
             append_state_audit({**base, "allowed": False,
                                 "detail": "%s: %s" % (type(exc).__name__, exc)})
             raise
@@ -110,7 +137,9 @@ class GuardedAdapter:
                 },
             )
             polls += 1
-            running = bool(status.get("running"))
+            running = status.get("running")
+            if type(running) is not bool:
+                raise RuntimeError("missing or invalid solver activity")
             if running:
                 saw_running = True
             if not running:
@@ -118,6 +147,7 @@ class GuardedAdapter:
                 # up; do not treat that as completion until either the solver was
                 # observed running, or the settle window has elapsed.
                 if saw_running or (time.monotonic() - started) >= settle_s:
+                    self.solve_in_flight = False
                     return {"running": False, "poll_count": polls, "last": status,
                             "saw_running": saw_running}
             if time.monotonic() - started >= timeout_s:
@@ -182,9 +212,11 @@ class GuardedAdapter:
         distribution = self.solver_settings.get("frequency_distribution")
         if distribution not in (None, "serial"):
             raise ValueError("unsupported frequency_distribution in guarded solver settings")
-        return self._call(
+        self.solve_in_flight = True
+        result = self._call(
             "analyze_design",
             {
+                **({"use_auto_settings": False} if self.allocated else {}),
                 "project_name": self.project_name,
                 "design_name": self.design_name,
                 "setup_name": setup_name,
@@ -199,6 +231,9 @@ class GuardedAdapter:
             },
         )
 
+        self.solve_in_flight = result.get("native_blocking") is not True and result.get("started") is not False
+        return result
+
     def wait_setup(self, setup_name: str, timeout_s: float,
                    poll_interval_s: float) -> dict[str, Any]:
         started = time.monotonic()
@@ -212,10 +247,13 @@ class GuardedAdapter:
                  "setup_name": setup_name},
             )
             polls += 1
-            running = bool(status.get("running"))
+            running = status.get("running")
+            if type(running) is not bool:
+                raise RuntimeError("missing or invalid solver activity")
             if running:
                 saw_running = True
             if not running and (saw_running or (time.monotonic() - started) >= settle_s):
+                self.solve_in_flight = False
                 return {"running": False, "poll_count": polls, "last": status,
                         "saw_running": saw_running}
             if time.monotonic() - started >= timeout_s:

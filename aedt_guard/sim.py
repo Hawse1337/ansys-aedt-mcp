@@ -189,6 +189,29 @@ class CampaignRunner:
 
     # -------------------------------------------------------------------- run
     def run(self) -> str:
+        # The admission wait is outside the solve time budget. The scheduler
+        # never interrupts an accepted run, including its additional setups.
+        acquire = getattr(type(self.adapter), "reserve_resources", None)
+        if acquire is None:
+            return self._run_admitted()
+        try:
+            lease = acquire(self.adapter, self.spec, self.run_id, self.timeout_s)
+        except Exception as exc:
+            from .resources import ResourceBusy
+            code = "RESOURCE_BUSY" if isinstance(exc, ResourceBusy) else "RESOURCE_ERROR"
+            self._fail(FAILED, f"resource admission failed: {exc}", submitted=False, reason_code=code)
+            return FAILED
+        try:
+            return self._run_admitted({
+                "resource_allocation": {
+                    "cores": lease.cores, "memory_gb": lease.memory_gb,
+                    "parallel_enabled": lease.enabled, "ticket": lease.id,
+                }
+            })
+        finally:
+            lease.release(uncertain=self.adapter.solve_in_flight)
+
+    def _run_admitted(self, admission: dict | None = None) -> str:
         policy = self.spec.get("execution_policy") or {}
         budget_s = None
         if policy.get("max_run_minutes"):
@@ -203,7 +226,8 @@ class CampaignRunner:
         except Exception as exc:  # noqa: BLE001
             self._fail(FAILED, f"preflight failed: {exc}")
             return FAILED
-        self._stage("PREPARED", **{k: pre.get(k) for k in ("validation_passed", "ff_sphere_present")})
+        self._stage("PREPARED", **{k: pre.get(k) for k in ("validation_passed", "ff_sphere_present")},
+                    **(admission or {}))
         if not pre.get("validation_passed", True):
             self._fail(FAILED, "preflight validation failed")
             return FAILED
@@ -224,6 +248,9 @@ class CampaignRunner:
             **({"native_blocking": True} if native_blocking else {}),
         )
         if self._record_engine_failure(native_errors):
+            return FAILED
+        if not native_blocking and submitted.get("started") is False:
+            self._fail(FAILED, "solver submission was refused")
             return FAILED
 
         if native_blocking:
@@ -270,6 +297,9 @@ class CampaignRunner:
                     extra_submission = self.adapter.analyze_setup(name) or {}
                     extra_errors = extra_submission.get("native_errors") or []
                     if self._record_engine_failure(extra_errors):
+                        return FAILED
+                    if extra_submission.get("started") is False and not extra_submission.get("native_blocking"):
+                        self._fail(FAILED, f"extra setup {name!r} submission was refused")
                         return FAILED
                     native_errors = native_errors + extra_errors
                     if extra_submission.get("native_blocking") is True:
@@ -349,7 +379,9 @@ class CampaignRunner:
             return FAILED
 
         if resumed_from is None:
-            self._stage("SOLVED", poll_count=poll_count)
+            self._stage("SOLVED", poll_count=poll_count,
+                        solution_data_complete=final.get("solution_data_complete"),
+                        unverified_setups=final.get("unverified_setups", []))
         extra = {"resumed_from": resumed_from} if resumed_from else {}
         self._stage("EXPORTING", **extra)
 

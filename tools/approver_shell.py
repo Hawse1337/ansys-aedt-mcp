@@ -81,11 +81,11 @@ def confirm_review(parent, *, is_new: bool, sections: list[tuple[str, str]]) -> 
 
 
 class Shell:
-    titles = ("待审批", "审批历史", "Builder 审查")
+    titles = ("待审批", "审批历史", "Builder 审查", "仿真调度")
 
     def __init__(self, app, asset_path):
         self.app, self.root = app, app.root
-        self.compact = None
+        self.compact = self.short = None
         self.rail = rail = tk.Frame(self.root, width=208, bg=NAVY)
         rail.pack(side="left", fill="y")
         rail.pack_propagate(False)
@@ -109,7 +109,8 @@ class Shell:
         self.name = tk.Label(
             self.brand,
             text="AEDT Builder\nApprover",
-            font=("Segoe UI", 13, "bold"),
+            # The logo and rail have fixed pixel widths even at high display scaling.
+            font=("Segoe UI", -18, "bold"),
             fg="white",
             bg=NAVY,
             bd=0,
@@ -124,11 +125,11 @@ class Shell:
                 ("\ue715", "待审批", "待审批"),
                 ("\ue81c", "审批历史", "历史"),
                 ("\ue70f", "Builder 审查", "审查"),
-                ("\ue9d2", "优化运行", "运行"),
+                ("\ue950", "仿真调度", "调度"),
             )
         ):
-            cmd = app.show_optimization_runs if i == 3 else lambda index=i: self.navigate(index)
-            self.items.append(NavItem(rail, glyph, name, short, cmd))
+            self.items.append(NavItem(rail, glyph, name, short, lambda index=i: self.navigate(index)))
+        self.runs = NavItem(rail, "\ue9d2", "优化运行", "运行", app.show_optimization_runs)
 
         self.bottom = tk.Frame(rail, bg=NAVY)
         self.bottom.pack(side="bottom", fill="x", pady=(0, 12))
@@ -186,7 +187,7 @@ class Shell:
         app.auto_approval_var.trace_add("write", self.mode_colors)
         self.mode_colors()
         self.root.bind("<Configure>", self._resize, add="+")
-        for i in range(3):
+        for i in range(len(self.titles)):
             self.root.bind(f"<Control-Key-{i + 1}>", lambda e, index=i: self.navigate(index))
         self.root.bind("<Control-f>", self.search)
         self.root.bind("<F5>", self.refresh)
@@ -203,10 +204,10 @@ class Shell:
     def _resize(self, event):
         if event.widget != self.root or event.width < 100:
             return
-        compact = event.width < 1030
-        if compact == self.compact:
+        compact, short = event.width < 1030, event.height < 580
+        if (compact, short) == (self.compact, self.short):
             return
-        self.compact = compact
+        self.compact, self.short = compact, short
         self.rail.configure(width=82 if compact else 208)
         self.brand.configure(height=80 if compact else 96)
         self.emblem.place(x=20, y=40 if compact else 48, anchor="w")
@@ -218,8 +219,10 @@ class Shell:
             self.name.place(x=74, y=48, anchor="w")
             self.notifications.pack(pady=(1, 3))
             self.section.configure(text="工作区")
-        for item in self.items + [self.help]:
+        for item in self.items + [self.runs, self.help]:
             item.compact = compact
+            item.configure(height=40 if short else 48)
+            item.pack_configure(pady=1 if short else 3)
             item.paint()
         self.header.configure(padx=13 if compact else 22, pady=11 if compact else 17)
         self.app.pages.pack_configure(padx=12 if compact else 20, pady=(0, 12 if compact else 18))
@@ -234,6 +237,9 @@ class Shell:
 
     def subtitle(self):
         index = self.app.pages.index("current")
+        if self.current() == self.app.resources:
+            self.subheading.configure(text=self.app.resources.summary, fg=MUTED)
+            return
         if index == 2:
             text = "检查候选脚本、参数与来源"
         elif not self.sync:
@@ -258,6 +264,9 @@ class Shell:
         return self.app.pages.nametowidget(self.app.pages.select())
 
     def refresh(self, _event=None):
+        if self.current() == self.app.resources:
+            self.app.resources.refresh()
+            return "break"
         if self.current() == self.app.editor:
             self.app.refresh()
         self.app._refresh_pending_requests()
@@ -265,13 +274,13 @@ class Shell:
 
     def search(self, _event=None):
         pane = self.current()
-        if pane != self.app.editor:
+        if pane in (self.app.inbox_view, self.app.history_view):
             pane.focus_search()
             return "break"
 
     def escape(self, _event=None):
         pane = self.current()
-        if pane != self.app.editor and pane._expanded:
+        if pane in (self.app.inbox_view, self.app.history_view) and pane._expanded:
             pane.toggle_reader()
             return "break"
 
@@ -289,7 +298,7 @@ class Shell:
         )
         for i, (key, action) in enumerate(
             (
-                ("Ctrl + 1 / 2 / 3", "切换待审批、历史和 Builder 审查"),
+                ("Ctrl + 1 / 2 / 3 / 4", "切换待审批、历史、Builder 审查和仿真调度"),
                 ("Ctrl + F", "搜索当前列表，支持空格分隔多个关键词"),
                 ("Ctrl + A / Delete", "审批历史与优化运行列表中全选或删除所选"),
                 ("Ctrl / Shift + 单击", "多选或连续选择多条记录"),

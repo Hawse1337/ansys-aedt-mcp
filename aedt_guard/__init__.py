@@ -6,19 +6,6 @@ tools in ``mcp_server`` wire it to the PyAEDT worker.
 """
 from __future__ import annotations
 
-from .evaluator import (
-    ArtifactError,
-    evaluate,
-    horizontal_level,
-    passivity,
-    peak_and_beam,
-    read_curve_csv,
-    read_touchstone,
-    realized_gain,
-    ripple,
-    s11_band,
-    sidelobe_level,
-)
 from .spec import (
     SCHEMA_VERSION,
     SpecError,
@@ -34,6 +21,20 @@ from .spec import (
     validate_spec,
 )
 from .store import Store
+
+
+def __getattr__(name):
+    # The standalone approver only uses state and scheduling. Import NumPy
+    # when callers actually ask for an artifact evaluator.
+    if name in {
+        "ArtifactError", "evaluate", "horizontal_level", "passivity", "peak_and_beam",
+        "read_curve_csv", "read_touchstone", "realized_gain", "ripple", "s11_band",
+        "sidelobe_level",
+    }:
+        from . import evaluator
+        globals()[name] = value = getattr(evaluator, name)
+        return value
+    raise AttributeError(name)
 
 __all__ = [
     "SCHEMA_VERSION",

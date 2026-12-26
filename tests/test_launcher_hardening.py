@@ -186,7 +186,10 @@ class DiscoveryRegressionTests(unittest.TestCase):
 
 
 def fake_vendor_module():
-    module = SimpleNamespace(launches=0, settings=SimpleNamespace(remote_rpc_session=None, use_lsf_scheduler=False))
+    module = SimpleNamespace(launches=0, settings=SimpleNamespace(
+        remote_rpc_session=None, remote_api=False, use_lsf_scheduler=False,
+        grpc_local=True, grpc_listen_all=False, activate_on_init=True, restore_window_on_init=True,
+    ))
     def launch(*args, **kwargs):
         module.launches += 1
         raise AssertionError('a fallback would have launched AEDT')
@@ -206,6 +209,8 @@ def fake_vendor_module():
             self._Desktop__initialize(False)
         def check_starting_mode(self):
             self.is_grpc_api = False
+        def _check_if_initialized(self):
+            return True
         def _validate_port(self):
             # Simulates the exact bug: vendor discovery misses the target.
             self.new_desktop = True
@@ -277,9 +282,146 @@ class AttachOnlyRegressionTests(unittest.TestCase):
                     module.Desktop._Desktop__initialize(obj,required)
 
     def test_unreviewed_pyaedt_version_is_refused(self):
-        with patch('importlib.metadata.version',return_value='2.0.0'):
-            with self.assertRaisesRegex(backend.BackendCommandError,'audited for PyAEDT 1.10.0'):
+        for version in ("1.10.0", "1.12.1", "2.0.0"):
+            with self.subTest(version=version), patch("importlib.metadata.version", return_value=version):
+                with self.assertRaisesRegex(backend.BackendCommandError, "audited for PyAEDT 1.12.0"):
+                    backend._audited_desktop_module()
+
+    def test_version_label_alone_does_not_approve_changed_desktop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "desktop.py").write_bytes(b"modified")
+            dist = Mock()
+            dist.locate_file.return_value = root
+            with patch("importlib.metadata.version", return_value="1.12.0"), \
+                    patch("importlib.metadata.distribution", return_value=dist), \
+                    self.assertRaisesRegex(backend.BackendCommandError, "differs from the audited wheel"):
                 backend._audited_desktop_module()
+
+    def test_remote_transport_cannot_skip_the_112_local_port_gate(self):
+        for field, value in (("grpc_local", False), ("grpc_listen_all", True), ("remote_api", True)):
+            module = fake_vendor_module()
+            setattr(module.settings, field, value)
+            with self.subTest(field=field), self.assertRaisesRegex(backend.BackendCommandError, "remote/LSF"):
+                with backend._attach_only_desktop(module, {"port": 50051}):
+                    self.fail("must not enter an unvalidated remote branch")
+            self.assertEqual(module.launches, 0)
+
+    def test_installed_wheel_grpc_orchestrator_reaches_only_the_mock_attach(self):
+        # Exercise the actual 1.12 branch and method signatures without
+        # constructing Desktop, loading a vendor DLL, or touching a socket.
+        module = backend._audited_desktop_module()
+        self.assertTrue(module.settings.release_own_handles_only)
+        desktop = SimpleNamespace(
+            new_desktop=False, machine="localhost", port=50051, logger=Mock(),
+            aedt_install_dir="unused", student_version=False, is_grpc_api=True,
+        )
+        cls = module.Desktop
+        with patch.object(module, "ON_CI", False), patch.object(module, "launch_aedt") as launch, \
+                patch.object(cls, "_Desktop__initialize", return_value=True) as attach, \
+                patch.object(backend, "_existing_target_owner", return_value=(12345, 1000.0)), \
+                backend._attach_only_desktop(module, {"port": 50051}, verified_owner=(12345, 1000.0),
+                                             grpc_port_hint=50051):
+            desktop._validate_port = cls._validate_port.__get__(desktop)
+            desktop._Desktop__initialize = cls._Desktop__initialize.__get__(desktop)
+            self.assertTrue(cls._Desktop__init_grpc(desktop))
+        attach.assert_called_once_with(desktop, new_desktop_required=False)
+        launch.assert_not_called()
+
+    def test_real_wheel_borrowed_init_preserves_focus_and_restores_settings_on_failure(self):
+        module = backend._audited_desktop_module()
+        native = Mock()
+        native.GetVersion.return_value = "2026.1.0"
+        desktop = SimpleNamespace(odesktop=native)
+        settings = module.settings
+        before = settings.activate_on_init, settings.restore_window_on_init
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            with backend._attach_only_desktop(module, {"port": 50051}, borrowed=True):
+                self.assertFalse(settings.activate_on_init)
+                self.assertFalse(settings.restore_window_on_init)
+                module.Desktop._Desktop__init_desktop(desktop)
+                raise RuntimeError("cancelled")
+        self.assertEqual((settings.activate_on_init, settings.restore_window_on_init), before)
+        native.RestoreWindow.assert_not_called()
+
+    def test_real_factory_paths_reuse_only_the_verified_desktop(self):
+        import ansys.aedt.core as aedt
+        module = fake_vendor_module()
+        desktop = object.__new__(module.Desktop)
+        desktop._guard_attach_identity = (12345, 1000.0, 50051)
+        desktop._guard_borrowed = True
+        desktop.aedt_process_id, desktop.port = 12345, 50051
+        desktop.odesktop = SimpleNamespace(GetProcessID=lambda: 12345)
+        module._desktop_sessions = {12345: desktop}
+        caps = backend.OfficialCapabilities()
+        app = SimpleNamespace(desktop_class=desktop, project_name="P", design_name="D")
+        flags = []
+
+        def construct(**kwargs):
+            flags.append((module.settings.activate_on_init, module.settings.restore_window_on_init))
+            self.assertTrue(desktop._check_if_initialized())
+            with self.assertRaisesRegex(backend.BackendCommandError, "did not reuse"):
+                object.__new__(module.Desktop)._check_if_initialized()
+            with self.assertRaisesRegex(backend.BackendCommandError, "fallback launch"):
+                module.launch_aedt()
+            return app
+
+        conn = dict(port=50051, new_desktop=False, machine="localhost")
+        with patch.object(backend, "_audited_desktop_module", return_value=module), \
+                patch.object(backend, "_existing_target_owner", return_value=(12345, 1000.0)), \
+                patch.object(aedt, "get_pyaedt_app", side_effect=construct), \
+                patch.object(aedt, "Hfss", side_effect=construct):
+            self.assertIs(caps._resolve_app(desktop, "P", "D"), app)
+            self.assertIs(backend._default_hfss_factory(desktop, **conn), app)
+            created = caps._create_design(desktop, backend.AedtTarget("port", 50051),
+                                          {"app_type": "Hfss", "design_name": "D"}, conn)
+            self.assertTrue(created["created"])
+        self.assertEqual(flags, [(False, False), (False, False), (True, True)])
+        self.assertEqual(module.launches, 0)
+
+    def test_app_factory_denies_stale_cache_reused_pid_or_mismatched_result(self):
+        for case in ("cached", "birth", "port", "missing_identity", "result"):
+            module = fake_vendor_module()
+            desktop = SimpleNamespace(_guard_attach_identity=(12345, 1000.0, 50051), _guard_borrowed=False,
+                                      port=50051, aedt_process_id=12345, odesktop=SimpleNamespace(GetProcessID=lambda: 12345))
+            module._desktop_sessions = {12345: desktop}
+            owner = (12345, 1000.0)
+            if case == "cached":
+                module._desktop_sessions[12345] = object()
+            elif case == "birth":
+                owner = (12345, 2000.0)
+            elif case == "port":
+                desktop.port = 50444
+            elif case == "missing_identity":
+                del desktop._guard_attach_identity
+            factory = Mock(return_value=SimpleNamespace(desktop_class=object()))
+            with self.subTest(case=case), patch.object(backend, "_audited_desktop_module", return_value=module), \
+                    patch.object(backend, "_existing_target_owner", return_value=owner), \
+                    self.assertRaises(backend.BackendCommandError):
+                backend._call_on_verified_desktop(desktop, factory)
+            self.assertEqual(factory.call_count, int(case == "result"))
+
+    def test_grpc_handshake_requires_same_validated_object_and_target(self):
+        for changed in ("missing", "object", "port", "machine", "grpc_local", "replay"):
+            module = fake_vendor_module()
+            desktop = SimpleNamespace(port=50051, machine="localhost", new_desktop=False, is_grpc_api=True)
+            with self.subTest(changed=changed), patch.object(backend, "_existing_target_owner",
+                    return_value=(12345, 1000.0)), backend._attach_only_desktop(module, {"port": 50051}):
+                if changed != "missing":
+                    self.assertEqual(module.Desktop._validate_port(desktop), 50051)
+                if changed == "object":
+                    desktop = SimpleNamespace(**vars(desktop))
+                elif changed == "port":
+                    desktop.port = 50052
+                elif changed == "machine":
+                    desktop.machine = "other-host"
+                elif changed == "grpc_local":
+                    module.settings.grpc_local = False
+                elif changed == "replay":
+                    self.assertTrue(module.Desktop._Desktop__initialize(desktop, False))
+                with self.assertRaises(backend.BackendCommandError):
+                    module.Desktop._Desktop__initialize(desktop, False)
+            self.assertEqual(module.launches, 0)
 
     def test_com_initializer_loads_utilities_without_creating_an_application(self):
         module = fake_vendor_module()

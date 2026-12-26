@@ -349,8 +349,9 @@ class NavItem(tk.Canvas):
             1, 1, w - 1, h - 1, 11, fill, "#52d1be" if self.focus_get() == self and not self.selected else ""
         )
         if self.compact:
-            self.create_text(w / 2, 15, text=self.glyph, font=(SYMBOL, 12), fill=fg)
-            self.create_text(w / 2, 35, text=self.short, font=(FONT, 8), fill=fg)
+            size = min(round(self.winfo_fpixels("12p")), round(h * 0.43))
+            self.create_text(w / 2, h * .31, text=self.glyph, font=(SYMBOL, -size), fill=fg)
+            self.create_text(w / 2, h * .74, text=self.short, font=(FONT, -round(size * .68)), fill=fg)
         else:
             self.create_text(24, h / 2, text=self.glyph, font=(SYMBOL, 13), fill=fg)
             self.create_text(45, h / 2, text=self.label, font=(FONT, 10, "bold"), fill=fg, anchor="w")

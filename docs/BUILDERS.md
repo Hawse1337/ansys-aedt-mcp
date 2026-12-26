@@ -72,9 +72,14 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/AEDT.Builder.Approver.exe).
-Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/v1.8.6.SHA256SUMS.txt).
+[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/AEDT.Builder.Approver.exe).
+Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/v1.8.7.SHA256SUMS.txt).
 Exit the previous approval app before launching the new copy. AEDT can stay open.
+
+Press **Ctrl+4** for **仿真调度** to inspect the queue and adjust CPU, memory
+and concurrency limits. Update the MCP server and switch idle workers to the
+same release so they share the [scheduling policy](RESOURCE_SCHEDULING.md).
+The default policy admits one job at a time.
 
 ![Pending requests and an automatic approval explanation with simulated data](approver.png)
 

@@ -1,4 +1,4 @@
-# Build the standalone Windows GUI with a Python environment containing PyInstaller 6.
+# Build the standalone Windows GUI with PyInstaller 6, Pillow and psutil.
 # Example: .\scripts\build_approver.ps1 -BuildPython .\.venv\Scripts\python.exe
 [CmdletBinding()]
 param(
@@ -12,6 +12,10 @@ $python = (Get-Command -Name $BuildPython -CommandType Application | Select-Obje
 $root = (Get-Item -LiteralPath $PSScriptRoot).Parent.FullName
 $tools = Join-Path $root 'tools'
 $assets = Join-Path $tools 'assets'
+& $python -c "import sys; sys.path.insert(0, sys.argv[1]); from aedt_guard.resources import resource_status" $root
+if ($LASTEXITCODE -ne 0) {
+    throw 'The approver resource dashboard is unavailable. Install psutil in the build environment.'
+}
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $work = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDirectory)
 [void][IO.Directory]::CreateDirectory($work)

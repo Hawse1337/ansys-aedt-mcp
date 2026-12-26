@@ -8,6 +8,7 @@ os.environ.setdefault("AEDT_GUARD_NO_DAEMON", "1")
 import tempfile
 import time
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -224,6 +225,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(len(result["ranked"]), 1)
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class CacheTests(unittest.TestCase):
     def setUp(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"

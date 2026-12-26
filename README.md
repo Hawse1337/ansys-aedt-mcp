@@ -4,13 +4,13 @@
   <a href="https://github.com/Hawse1337/ansys-aedt-mcp/actions/workflows/ci.yml"><img alt="tests" src="https://github.com/Hawse1337/ansys-aedt-mcp/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/Hawse1337/ansys-aedt-mcp/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/Hawse1337/ansys-aedt-mcp?color=e4572e"></a>
   <a href="LICENSE"><img alt="license: MIT" src="https://img.shields.io/badge/license-MIT-2a9d8f"></a>
-  <img alt="python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-23262b">
+  <img alt="python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-23262b">
   <img alt="AES 2026 R1" src="https://img.shields.io/badge/AEDT-2026%20R1-2a9d8f">
 </p>
 
 This module lets MCP clients such as Codex and DeepSeek Harness control Ansys Electronics Desktop through PyAEDT. AEDT 2026 R1 is the default and live-tested target.
 
-**[AEDT Builder Approver 1.8.6 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.6/AEDT.Builder.Approver.exe)** · Search requests, expand long explanations and inspect new Builders before approval. [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.6)
+**[AEDT Builder Approver 1.8.7 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/AEDT.Builder.Approver.exe)** · [Parallel simulation](#parallel-simulation) · [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.7)
 
 In **优化运行**, search by the current Aster campaign state, including **等待审批** (waiting for approval) and **预检受阻** (project preflight blocked). Press **F5** after resuming a campaign. The earlier event retains its recorded status.
 
@@ -36,7 +36,7 @@ isolation (separate account/VM, AppLocker/WDAC) when you need a hard boundary.
 ## Quick start
 
 ```powershell
-py -3.10 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
@@ -351,7 +351,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.6)
+## Enforcement boundary (v1.8.7)
 
 The registry includes guard launches and existing windows confirmed by their operator.
 `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
@@ -383,15 +383,21 @@ On Windows, the close watcher is disabled for operator-adopted windows. For a gu
 
 ## Install
 
-Use Python 3.10 or newer:
+Use Python 3.12 or newer:
 
 ```powershell
-py -3.10 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -U pip
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
-The package pins PyAEDT 1.10.0, the current stable release ([documentation](https://aedt.docs.pyansys.com/version/stable/index.html)). Set `AEDT_INSTALL_DIR` to the directory containing `ansysedt.exe` when using `launch_aedt`.
+This guard pins [PyAEDT 1.12.0](https://github.com/ansys/pyaedt/releases/tag/v1.12.0). Set `AEDT_INSTALL_DIR` to the directory containing `ansysedt.exe` when using `launch_aedt`. Keep the [official MCP](https://github.com/ansys/pyaedt-mcp/releases/tag/v0.6.3) in a separate environment. Both distributions use the same package name. Use the guard for approved workflows.
+
+## Parallel simulation
+
+Open **仿真调度** in the Windows approver with **Ctrl+4**. The initial policy admits one job at a time. Set memory headroom, estimated memory per job, CPU threshold, default cores and a concurrency cap within your license, then select **允许并发** and **应用设置**. **暂停新任务** stops admission without interrupting running work.
+
+Call `get_resource_status` to inspect the shared budget. Use one dedicated, empty managed desktop per worker and separate working copies. Aster supports `search screen ... --parallel-pids PID1 PID2`. See [resource scheduling](docs/RESOURCE_SCHEDULING.md) for policy scope, recovery and the separate official MCP installation.
 
 ## MCP Configuration
 

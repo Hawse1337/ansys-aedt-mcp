@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
+from functools import wraps
 import json
 import subprocess
 import sys
@@ -42,15 +44,24 @@ from aedt_guard.archive import (
     read_best,
 )
 from aedt_guard.audit import summarize as audit_summary
-from aedt_guard.sim import CampaignRunner, hard_results, last_stage, named_metrics
+from aedt_guard.resources import Lease, ResourceBusy, acquire_async, resource_status
+from aedt_guard.sim import CampaignRunner, hard_results, named_metrics
+from guard_file_lock import file_lock
 from aedt_guard.saved_results import ExportBatch, FarFieldExport, parse_batch
-from aedt_guard.tokens import issue_token, revoke_token
+from aedt_guard.tokens import TokenError, issue_token, revoke_token, validate_setup_scope
+from aedt_guard.daemon import DaemonPaths, RunDaemon, TERMINAL_STATUSES, spec_digest
 from aedt_guidelines import get_guidelines
 from aedt_installation import check_aedt_installation
 from aedt_launcher import AedtLauncher
 from aedt_target import AedtTarget
 from session_discovery import SessionDiscovery
-from worker_client import WorkerClient, WorkerRemoteError
+from worker_client import (
+    WorkerClient,
+    WorkerProcessError,
+    WorkerProtocolOutputError,
+    WorkerRemoteError,
+    WorkerTimeoutError,
+)
 from maxwell_tools import register_maxwell_tools
 
 AEDTAppType = Literal[
@@ -130,7 +141,7 @@ Turning debug off refuses new work without stopping a submitted solve.
 """
 
 DEBUG_TOOLS = frozenset({
-    "guard_status", "list_aedt_sessions", "check_aedt_installed", "check_aedt_status",
+    "guard_status", "get_resource_status", "list_aedt_sessions", "check_aedt_installed", "check_aedt_status",
     "launch_aedt", "connect_to_aedt", "disconnect_from_aedt", "check_aedt_connection",
     "release_connection", "get_pyaedt_logs", "list_projects", "list_designs", "open_project",
     "create_design", "get_project_info", "close_projects", "create_hfss_design", "save_project",
@@ -286,7 +297,10 @@ def _reject_guard_state_path(path: str | None, label: str) -> None:
     except OSError:
         return
     state = managed_sessions.state_dir().resolve()
-    if resolved == state or state in resolved.parents:
+    from aedt_guard.resources import resource_directory
+    resource_dir = resource_directory().resolve()
+    if (resolved == state or state in resolved.parents or resolved == resource_dir
+            or resource_dir in resolved.parents):
         raise ValueError(
             "%s path must not be inside the guard state directory (%s)" % (label, state)
         )
@@ -351,6 +365,12 @@ def _visible_sessions() -> list[dict[str, Any]]:
             "listening_ports": [port] if port and managed_sessions.is_managed(port=port) else [],
         })
     return sessions
+
+
+@mcp.tool()
+async def get_resource_status() -> dict[str, Any]:
+    """Read local solve capacity, reservations and queue without attaching to AEDT."""
+    return await asyncio.to_thread(resource_status)
 
 
 @mcp.tool()
@@ -578,6 +598,7 @@ async def release_adopted_session(pid: int, expected_create_time: float) -> dict
                        outcome="allowed", detail=f"released={released}")
     result = {"released": released, "pid": pid, "closed_desktop": False}
     if released:
+        _stop_solve_monitor(target)
         try:
             await worker_client.release_async(target)
         except Exception as exc:
@@ -654,6 +675,7 @@ async def disconnect_from_aedt(
             ),
         }
     target = _target(pid, port)
+    _stop_solve_monitor(target)
     result = await _worker_call(
         "disconnect_from_aedt",
         pid=pid,
@@ -686,6 +708,7 @@ async def release_connection(
 ) -> dict[str, Any]:
     """Release the broker for one explicit AEDT target without closing AEDT."""
     target = _target(pid, port)
+    _stop_solve_monitor(target)
     try:
         result = await worker_client.release_async(target, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - audited then re-raised
@@ -992,7 +1015,6 @@ async def run_approved_builder(
         requirement as physics_requirement,
     )
 
-    started = time.time()
     audit_args = {"builder_id": builder_id, "params": params or {}, "outdir": outdir}
     from aedt_guard.provenance import record_run
 
@@ -1121,6 +1143,30 @@ async def run_approved_builder(
             response["request"] = request
         return response
 
+    # Admission follows approval, before touching an AEDT window or creating a
+    # working copy. A queue refusal must never look like a worker timeout.
+    if pid is not None or port is not None:
+        _target(pid, port)
+    try:
+        lease = await acquire_async(
+            f"builder:{builder_id}", pid=pid, port=port,
+            key="out:" + str(Path(final_outdir).resolve()).casefold(),
+            cores=_requested_cores(cleaned),
+            timeout_s=300.0 if timeout is None else max(0.0, min(300.0, timeout)),
+        )
+    except ResourceBusy as exc:
+        _audit_worker_call(
+            "run_approved_builder", pid=pid, port=port,
+            arguments=audit_args, outcome="refused", detail=str(exc),
+        )
+        return {
+            "builder_id": builder_id, "refused": True, "executed": False,
+            "status": "resource_busy", "reason_code": "RESOURCE_BUSY", "reason": str(exc),
+            "provenance": _record_provenance("refused", error=str(exc)),
+        }
+    started = time.time()
+    uncertain = False
+    submitted = False
     execution_id = f"builder-{uuid.uuid4().hex}"
     work_root = Path(final_outdir) / "_work"
     work_dir = None
@@ -1140,6 +1186,7 @@ async def run_approved_builder(
             raise BuilderError("source project changed during preparation")
         if pid is None and port is None:
             launched = await launch_aedt(non_graphical=True)
+            lease.bind(int(launched["pid"]), launched.get("port"))
             launched_pid = int(launched["pid"])
             pid = launched_pid
             port = None
@@ -1149,6 +1196,7 @@ async def run_approved_builder(
              "params": cleaned, "outdir": final_outdir},
             ensure_ascii=False, sort_keys=True,
         )[:500]
+        submitted = True
         result = await _worker_call(
             "run_approved_builder",
             pid=pid,
@@ -1228,6 +1276,8 @@ async def run_approved_builder(
         return result
     except asyncio.CancelledError:
         # The client/tool cancellation does not prove the worker stopped; keep the working copy.
+        if submitted:
+            retain_work = uncertain = True
         _record_provenance("cancelled", run_id=execution_id,
                            error="client cancelled while worker was running")
         _audit_worker_call(
@@ -1236,12 +1286,14 @@ async def run_approved_builder(
             detail="builder cancelled by client; working copy retained for the running worker",
         )
         raise
-    except TimeoutError as exc:
+    except (TimeoutError, WorkerTimeoutError) as exc:
         # A client/tool timeout is not proof that the solver stopped.  Closing the
         # desktop here aborted long builds that were still running and forced the
         # caller to launch a fresh session on retry.  Keep both the working copy
         # and the managed session so the caller can inspect artifacts or poll it.
-        retain_work = True
+        if not submitted:
+            raise
+        retain_work = uncertain = True
         _audit_worker_call(
             "run_approved_builder", pid=pid, port=port,
             arguments=audit_args, outcome="timeout",
@@ -1279,8 +1331,8 @@ async def run_approved_builder(
             "provenance": _record_provenance("timeout", run_id=execution_id, error=str(exc)),
         }
     except Exception as exc:  # noqa: BLE001 - report + cleanup
-        if isinstance(exc, TimeoutError):
-            retain_work = True
+        if isinstance(exc, (WorkerProcessError, WorkerProtocolOutputError)):
+            retain_work = uncertain = True
         preflight = isinstance(exc, WorkerRemoteError) and exc.code == "builder_project_preflight"
         provenance = _record_provenance("refused" if preflight else "failed", run_id=execution_id,
                                         error="%s: %s" % (type(exc).__name__, exc))
@@ -1289,7 +1341,7 @@ async def run_approved_builder(
             arguments=audit_args, outcome="refused",
             detail=("builder execution failed: %s: %s" % (type(exc).__name__, exc))[:500],
         )
-        if launched_pid is not None:
+        if launched_pid is not None and not uncertain:
             try:
                 await asyncio.wait_for(
                     disconnect_from_aedt(pid=launched_pid, close_desktop=True),
@@ -1311,6 +1363,7 @@ async def run_approved_builder(
                 work_root.rmdir()
             except OSError:
                 pass
+        lease.release(uncertain=uncertain)
 
 
 @mcp.tool()
@@ -1423,13 +1476,16 @@ async def close_projects(
     pid: int | None = None,
     port: int | None = None,
     timeout: float | None = None,
+    expected_project_paths: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Close only the named projects in one explicit AEDT target."""
+    """Close named projects. For automatic cleanup require exact absolute paths by name."""
     return await _worker_call(
         "close_projects",
         pid=pid,
         port=port,
-        arguments={"project_names": project_names, "save": save},
+        arguments={"project_names": project_names, "save": save, **(
+            {"expected_project_paths": expected_project_paths} if expected_project_paths is not None else {}
+        )},
         timeout=timeout,
     )
 
@@ -1502,6 +1558,108 @@ async def validate_design(
     )
 
 
+def _requested_cores(arguments: dict[str, Any]) -> int | None:
+    cores = arguments.get("num_cores")
+    tasks = arguments.get("num_tasks")
+    # The Builder's numeric schema normalises integers to floats.
+    def positive(value: Any) -> bool:
+        return (type(value) is int or type(value) is float and value.is_integer()) and value > 0
+
+    if not positive(cores):
+        return None
+    return int(cores) * (int(tasks) if positive(tasks) else 1)
+
+
+# Keep a strong reference until completion. A broker release during submission
+# removes its marker so a delayed response cannot cause an automatic reconnect.
+_solve_monitors: dict[AedtTarget, Lease | asyncio.Task] = {}
+_SOLVE_POLL_S = 5.0
+_SOLVE_SETTLE_S = 20.0
+
+
+def _forget_monitor(monitor: Lease | asyncio.Task) -> None:
+    for target, active in list(_solve_monitors.items()):
+        if active is monitor:
+            del _solve_monitors[target]
+
+
+def _stop_solve_monitor(target: AedtTarget) -> None:
+    monitor = _solve_monitors.get(target)
+    if monitor is not None:
+        _forget_monitor(monitor)
+    if isinstance(monitor, asyncio.Task):
+        monitor.cancel()
+
+
+async def _solve_call(
+    command: str, *, pid: int | None, port: int | None, arguments: dict[str, Any],
+    timeout: float | None, poll: bool = False, blocking_timeout_s: float | None = None,
+    blocking_poll_interval_s: float = 5.0,
+) -> dict[str, Any]:
+    """Reserve before submitting. Only a definite refusal or solver exit frees capacity."""
+    target = _target(pid, port)
+    wr90 = command == "build_wr90_waveguide"
+    try:
+        lease = await acquire_async(
+            command, pid=pid, port=port, timeout_s=0,
+            cores=2 if wr90 else _requested_cores(arguments),
+        )
+    except ResourceBusy as exc:
+        _audit_worker_call(command, pid=pid, port=port, arguments=arguments,
+                           outcome="refused", detail=str(exc))
+        raise
+    uncertain = False
+    handed_off = False
+    try:
+        # An operator may release the broker using either alias of this session.
+        targets = {target} | {AedtTarget(kind, lease.target[kind])
+                              for kind in ("pid", "port") if lease.target.get(kind)}
+        _solve_monitors.update(dict.fromkeys(targets, lease))
+        if lease.enabled and not (wr90 or arguments.get("acf_file") or arguments.get("analyze_all_designs")):
+            tasks = arguments.get("num_tasks") or 1
+            if tasks < 1 or tasks > lease.cores:
+                raise ValueError("num_tasks must fit within the reserved core count")
+            if arguments.get("num_cores") is None:
+                arguments["num_cores"] = lease.cores // tasks
+            arguments["use_auto_settings"] = False
+        result = await _worker_call(
+            command, pid=pid, port=port, arguments=arguments, timeout=timeout,
+        )
+        if (wr90 or arguments.get("blocking") or result.get("native_blocking") is True
+                or result.get("started") is False or result.get("api_returned_success") is False
+                or result.get("solver_completion_confirmed") is True):
+            return result
+        if _solve_monitors.get(target) is not lease:
+            uncertain = True  # Client detached while the solve was being submitted.
+            return result
+
+        def finish(task: asyncio.Task) -> None:
+            _forget_monitor(task)
+            # A task can be cancelled even before the first poll begins.
+            idle = (not task.cancelled() and task.exception() is None
+                    and task.result()["blocking_status"] == "completed")
+            lease.release(uncertain=not idle)
+
+        monitor = asyncio.create_task(_poll_submitted_solve(
+            pid=pid, port=port, arguments=arguments, timeout=timeout, background=not poll,
+            blocking_timeout_s=blocking_timeout_s, blocking_poll_interval_s=blocking_poll_interval_s,
+        ))
+        _solve_monitors.update(dict.fromkeys(targets, monitor))
+        monitor.add_done_callback(finish)
+        handed_off = True
+        if poll:
+            result.update(await monitor)
+        return result
+    except (asyncio.CancelledError, TimeoutError, WorkerTimeoutError,
+            WorkerProcessError, WorkerProtocolOutputError):
+        uncertain = True
+        raise
+    finally:
+        if not handed_off:
+            _forget_monitor(lease)
+            lease.release(uncertain=uncertain)
+
+
 @mcp.tool()
 async def analyze_design(
     setup_name: str | None = None,
@@ -1544,10 +1702,13 @@ async def analyze_design(
     """
     if blocking and (not project_name or not design_name):
         raise ValueError("blocking=true requires project_name and design_name")
-    result = await _worker_call(
+    return await _solve_call(
         "analyze_design",
         pid=pid,
         port=port,
+        poll=blocking,
+        blocking_timeout_s=blocking_timeout_s,
+        blocking_poll_interval_s=blocking_poll_interval_s,
         arguments={
             "setup_name": setup_name,
             "project_name": project_name,
@@ -1568,41 +1729,52 @@ async def analyze_design(
         },
         timeout=timeout if timeout is not None else 600.0,
     )
-    if not blocking:
-        return result
+
+
+async def _poll_submitted_solve(
+    *, pid: int | None, port: int | None, arguments: dict[str, Any], timeout: float | None,
+    background: bool, blocking_timeout_s: float | None, blocking_poll_interval_s: float,
+) -> dict[str, Any]:
     started_at = time.monotonic()
-    interval = max(1.0, float(blocking_poll_interval_s))
+    interval = _SOLVE_POLL_S if background else max(1.0, float(blocking_poll_interval_s))
+    # Non-HFSS and unnamed designs must never be opened by a background poll.
+    status_args = {"desktop_only": True} if background else {
+        "project_name": arguments["project_name"], "design_name": arguments["design_name"],
+        "setup_name": arguments.get("setup_name") or "",
+    }
+    saw_running = False
     polls = 0
     blocking_status = "error"
     last_status: dict[str, Any] = {}
     while True:
+        if background or polls:
+            await asyncio.sleep(interval)
         polls += 1
         try:
             last_status = await _worker_call(
                 "analysis_status",
                 pid=pid,
                 port=port,
-                arguments={
-                    "project_name": project_name,
-                    "design_name": design_name,
-                    "setup_name": setup_name or "",
-                },
-                timeout=timeout if timeout is not None else 600.0,
+                arguments=status_args,
+                timeout=30.0 if background else timeout,
             )
-            running = bool(last_status.get("running", False))
+            running = last_status.get("running")
+            if type(running) is not bool:
+                raise ValueError("AEDT did not report a definite simulation state")
         except Exception as exc:  # noqa: BLE001
             blocking_status = "error"
             last_status = {"poll_error": repr(exc)[:300]}
             break
-        if not running:
+        elapsed = time.monotonic() - started_at
+        saw_running |= running
+        # AEDT can report idle briefly before the submitted solver starts.
+        if not running and (saw_running or elapsed >= _SOLVE_SETTLE_S):
             blocking_status = "completed"
             break
-        elapsed = time.monotonic() - started_at
         if blocking_timeout_s is not None and elapsed >= float(blocking_timeout_s):
             blocking_status = "timed_out"
             break
-        await asyncio.sleep(interval)
-    result.update({
+    return {
         "blocking_requested": True,
         "blocking_status": blocking_status,
         "blocking_elapsed_s": round(time.monotonic() - started_at, 2),
@@ -1613,8 +1785,7 @@ async def analyze_design(
         "blocking_note": "blocking_status 'completed' means the solver reported idle, "
                         "not that convergence or result integrity were verified; "
                         "call finalize_solve and verify the evidence.",
-    })
-    return result
+    }
 
 
 @mcp.tool()
@@ -1770,7 +1941,7 @@ async def start_analysis(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Start a named HFSS analysis; non-blocking is the default."""
-    return await _worker_call(
+    return await _solve_call(
         "start_analysis",
         pid=pid,
         port=port,
@@ -1823,7 +1994,8 @@ async def build_wr90_waveguide(
     destination = output_dir.strip() or str(
         Path(__file__).resolve().parent / "test-artifacts" / "WR90_Waveguide"
     )
-    return await _worker_call(
+    call = _solve_call if solve else _worker_call
+    return await call(
         "build_wr90_waveguide",
         pid=pid,
         port=port,
@@ -1920,7 +2092,8 @@ async def finalize_solve(
     call fail with E_SAVE_MISSING). Then each setup is probed; setups without
     solution data are listed under ``incomplete_setups`` and
     ``solution_data_complete`` stays false, so a run cannot be reported as
-    COMPLETED while data is missing.
+    COMPLETED while data is missing. If no setup is known missing but one
+    cannot be verified, the aggregate is null and unverified_setups lists it.
     """
     return await _worker_call(
         "finalize_solve",
@@ -2530,7 +2703,18 @@ def _load_campaign(campaign_dir: str) -> tuple[dict[str, Any], dict[str, Path]]:
     return load_spec(paths["spec"]), paths
 
 
+def _campaign_write(fn):
+    """Serialize registration and spec changes, never the simulation itself."""
+    @wraps(fn)
+    def registered(campaign_dir, *args, **kwargs):
+        paths = _campaign_paths(campaign_dir)
+        with file_lock(paths["root"] / "submission.lock"):
+            return fn(campaign_dir, *args, **kwargs)
+    return registered
+
+
 @mcp.tool()
+@_campaign_write
 def spec_create(
     campaign_dir: str,
     project: str,
@@ -2576,6 +2760,7 @@ def spec_get(campaign_dir: str) -> dict[str, Any]:
 
 
 @mcp.tool()
+@_campaign_write
 def spec_update_with_approval(
     campaign_dir: str,
     changes: dict[str, Any],
@@ -2666,6 +2851,7 @@ from aedt_guard.worker_adapter import GuardedAdapter as _GuardedAdapter
 
 
 @mcp.tool()
+@_campaign_write
 def submit_guarded_run(
     campaign_dir: str,
     project_name: str,
@@ -2693,14 +2879,19 @@ def submit_guarded_run(
     source: str = "manual",
     optimizer: str = "",
     frequency_distribution: Literal["serial"] | None = None,
+    one_shot_daemon: bool = False,
 ) -> dict[str, Any]:
     """Submit one guarded run and return immediately with its run_id (v1.6).
 
     The background runner performs preflight, submission, polling, save +
     solution-data verification, artifact export and evaluation, and only then
     marks the run COMPLETED. Query progress with ``get_run_status``.
+    A concurrent retry with identical settings, candidate, campaign and target
+    returns the in-flight run_id and reused=true without starting another job.
+    Extra setups must be distinct explicit names registered at submission.
     ``frequency_distribution="serial"`` requests single-task HFSS frequency
-    sweeps with shared-memory cores for each frequency.
+    sweeps with shared-memory cores for each frequency. Use one_shot_daemon
+    only for a dedicated per-attempt campaign, never for a shared queue.
 
     Optional campaign/candidate/purpose/source/optimizer provenance is recorded for the
     approver GUI (defaults to manual). It is not used by the solver.
@@ -2723,6 +2914,14 @@ def submit_guarded_run(
             run_id=run_id,
         )
 
+    target = _target(pid, port)
+    for duration in (worker_timeout, poll_interval_s, timeout_s):
+        if type(duration) not in (float, int) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError("worker_timeout, timeout_s and poll_interval_s must be finite and positive")
+    try:
+        extra_setups = validate_setup_scope(setup_name, extra_setups) or None
+    except TokenError as exc:
+        raise ValueError(str(exc)) from exc
     resolved_frequencies = resolve_frequencies(spec, frequencies_ghz)
     solver = resolve_solver_settings(
         spec,
@@ -2757,8 +2956,31 @@ def submit_guarded_run(
         **({"frequency_distribution": solver["frequency_distribution"]}
            if "frequency_distribution" in solver else {}),
     )
+    fingerprint = spec_digest(spec)
+    request_key = _cache_key(cache_key=cache_key, spec=fingerprint, target=target.key,
+                             solver=solver, candidate=candidate_id, campaign=campaign_id)
     with Store(paths["db"]) as store:
         cached = store.find_completed_by_cache_key(spec["project"], cache_key)
+        # New receipts are bound to the full spec. A re-created v1 may have
+        # different goals or constraints even though its version is unchanged.
+        if cached:
+            receipt = paths["runs"] / cached["run_id"] / "run.json"
+            if receipt.is_file():
+                previous = json.loads(receipt.read_text(encoding="utf-8"))
+                if previous.get("spec_sha256", fingerprint) != fingerprint:
+                    cached = None
+        if not cached:
+            for current in store.pending_by_cache_key(spec["project"], cache_key):
+                receipt = paths["runs"] / current["run_id"] / "run.json"
+                if not receipt.is_file():
+                    continue
+                previous = json.loads(receipt.read_text(encoding="utf-8"))
+                if previous.get("request_key") == request_key:
+                    return {**current, "reused": True, "cached": False,
+                            "status": "QUEUED" if current["status"] == "CREATED" else current["status"],
+                            "solver_settings": solver, "spec_version": spec["version"],
+                            "frequencies_ghz": resolved_frequencies,
+                            "note": "matching run already registered; poll this run_id instead of resubmitting"}
     if cached is not None:
         _record_provenance(
             "completed",
@@ -2780,9 +3002,11 @@ def submit_guarded_run(
             "note": "identical parameters and spec version already completed; no solve started",
         }
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    while (paths["runs"] / run_id).exists():
+        run_id = f"{run_id}-{uuid.uuid4().hex[:8]}"
     runs_root = paths["runs"] / run_id
     artifact_dir = runs_root / "artifacts"
-    runs_root.mkdir(parents=True, exist_ok=True)
+    runs_root.mkdir(parents=True, exist_ok=False)
     (runs_root / "run.json").write_text(
         json.dumps(
             {
@@ -2791,6 +3015,11 @@ def submit_guarded_run(
                 "design": design_name,
                 "setup": setup_name,
                 "spec_version": spec["version"],
+                "spec_sha256": fingerprint,
+                "request_key": request_key,
+                "sweep_name": sweep_name,
+                "extra_setups": extra_setups or [],
+                "farfield_setup_name": farfield_setup_name,
                 "params": params or {},
                 "cuts": cuts or ["theta_phi0", "phi_theta90"],
                 "frequency_ghz": frequency_ghz,
@@ -2803,34 +3032,23 @@ def submit_guarded_run(
         ),
         encoding="utf-8",
     )
-    with Store(paths["db"]) as store:
-        store.add_run(
-            run_id,
-            spec["project"],
-            spec["version"],
-            {
-                **(params or {}),
-                "project_name": project_name,
-                "design_name": design_name,
-                "setup_name": setup_name,
-                "pid": pid,
-                "port": port,
-                **({"farfield_setup_name": farfield_setup_name}
-                   if farfield_setup_name else {}),
-                **({"extra_setups": list(extra_setups)} if extra_setups else {}),
-            },
-            status="CREATED",
-            artifact_dir=str(artifact_dir),
-            cache_key=cache_key,
-        )
     run_token = issue_token(
         paths["root"],
         run_id=run_id,
         project=project_name,
         design=design_name,
         setup=setup_name,
+        extra_setups=extra_setups,
         ttl_s=max(float(timeout_s), 600.0) + 600.0,
     )
+
+    def _registration_failed(error):
+        with Store(paths["db"]) as store:
+            store.set_status(run_id, "FAILED", notes=json.dumps([{
+                "stage": "FAILED", "reason_code": "DISPATCH_FAILED", "submitted": False,
+                "error": str(error)[:600],
+            }]))
+
     adapter = _GuardedAdapter(
         pid=pid,
         port=port,
@@ -2849,6 +3067,8 @@ def submit_guarded_run(
 
     request_payload = {
         "run_id": run_id,
+        "spec_version": spec["version"],
+        "spec_sha256": fingerprint,
         "project_name": project_name,
         "design_name": design_name,
         "setup_name": setup_name,
@@ -2867,15 +3087,45 @@ def submit_guarded_run(
         "timeout_s": timeout_s,
         "poll_interval_s": poll_interval_s,
     }
-    daemon_ready = False
     try:
-        from aedt_guard.daemon import DaemonPaths
-
-        DaemonPaths(paths["root"]).ensure().write_request(request_payload)
-        daemon_ready = _ensure_daemon(paths["root"])
+        queue = DaemonPaths(paths["root"]).ensure()
+        with Store(paths["db"]) as store:
+            store.add_run(
+                run_id,
+                spec["project"],
+                spec["version"],
+                {
+                    **(params or {}),
+                    "project_name": project_name,
+                    "design_name": design_name,
+                    "setup_name": setup_name,
+                    "pid": pid,
+                    "port": port,
+                    **({"farfield_setup_name": farfield_setup_name}
+                       if farfield_setup_name else {}),
+                    **({"extra_setups": list(extra_setups)} if extra_setups else {}),
+                },
+                status="CREATED",
+                artifact_dir=str(artifact_dir),
+                cache_key=cache_key,
+            )
+    except Exception:
+        revoke_token(run_token)
+        raise
+    try:
+        queue.write_request(request_payload)
+    except Exception as exc:
+        revoke_token(run_token)
+        _registration_failed(exc)
+        raise
+    try:
+        daemon_ready = (_ensure_daemon(paths["root"], once=True) if one_shot_daemon
+                        else _ensure_daemon(paths["root"]))
     except Exception:  # noqa: BLE001 - fall back to the in-process runner
         daemon_ready = False
-    if daemon_ready:
+    # A daemon may have accepted the request even if startup timed out. Never
+    # run a second copy or revoke a token that the other executor now owns.
+    if daemon_ready or not queue.claim(run_id, require_request=True):
         _record_provenance("queued", run_id=run_id, artifact_dir=str(artifact_dir))
         return {
             "run_id": run_id,
@@ -2888,7 +3138,7 @@ def submit_guarded_run(
             "note": "queued for the resident daemon; poll get_run_status until a terminal state",
         }
 
-    def _run_in_background() -> None:
+    def _execute_claimed_run() -> None:
         store = Store(paths["db"])
         def _on_completed(payload: dict[str, Any]) -> None:
             commit_best(
@@ -2930,10 +3180,27 @@ def submit_guarded_run(
                 pass
         finally:
             store.close()
+
+    def _release_claim() -> None:
+        try:
+            queue.drop_request(run_id)
+        finally:
+            queue.release(run_id)
             revoke_token(run_token)
 
+    def _run_in_background() -> None:
+        try:
+            _execute_claimed_run()
+        finally:
+            _release_claim()
+
     thread = threading.Thread(target=_run_in_background, name=f"guarded-{run_id}", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception as exc:
+        _release_claim()
+        _registration_failed(exc)
+        raise
     _record_provenance("running", run_id=run_id, artifact_dir=str(artifact_dir))
     return {
         "run_id": run_id,
@@ -2972,9 +3239,16 @@ def get_run_status(campaign_dir: str, run_id: str | None = None) -> dict[str, An
             solver_settings = json.loads(run_json.read_text(encoding="utf-8")).get("solver_settings")
         except (json.JSONDecodeError, OSError):
             solver_settings = None
+    allocation = next((stage["resource_allocation"] for stage in stage_log
+                       if isinstance(stage, dict) and "resource_allocation" in stage), None)
+    refusal = next((stage for stage in stage_log if isinstance(stage, dict)
+                    and stage.get("reason_code") and stage.get("submitted") is False), None)
     return {
         "run_id": run_id,
         "status": detail["status"],
+        **({"resource_allocation": allocation} if allocation else {}),
+        **({"reason_code": refusal["reason_code"], "refused": True, "executed": False,
+            "reason": refusal.get("error")} if refusal else {}),
         "params": detail["params"],
         "artifact_dir": detail["artifact_dir"],
         "solver_settings": solver_settings,
@@ -2985,11 +3259,11 @@ def get_run_status(campaign_dir: str, run_id: str | None = None) -> dict[str, An
             for name, row in (detail.get("metrics") or {}).items()
         },
         "stage_log": stage_log,
-        "terminal": detail["status"] in {"COMPLETED", "FAILED", "RECOVERY_REQUIRED"},
+        "terminal": detail["status"] in TERMINAL_STATUSES,
     }
 
 
-def _ensure_daemon(campaign_root: Path) -> bool:
+def _ensure_daemon(campaign_root: Path, *, once: bool = False) -> bool:
     """Start the resident run daemon for this campaign when it is not running."""
     from aedt_guard.daemon import DaemonPaths
 
@@ -3008,7 +3282,7 @@ def _ensure_daemon(campaign_root: Path) -> bool:
                 subprocess, "CREATE_NEW_PROCESS_GROUP", 0
             )
             subprocess.Popen(
-                [sys.executable, str(script), "--campaign", str(paths.root)],
+                [sys.executable, str(script), "--campaign", str(paths.root), *(["--once"] if once else [])],
                 cwd=str(script.parent),
                 stdout=log,
                 stderr=log,
@@ -3076,88 +3350,88 @@ def resume_guarded_run(
     closed when that evidence is missing.
     """
     spec, paths = _load_campaign(campaign_dir)
-    with Store(paths["db"]) as store:
-        detail = store.get_run(run_id)
-    if detail is None:
-        raise ValueError(f"unknown run_id: {run_id}")
-    if detail["status"] in {"COMPLETED", "FAILED"}:
-        return {
-            "run_id": run_id,
-            "status": detail["status"],
-            "resumed": False,
-            "note": "run already reached a terminal state",
-        }
+    queue = DaemonPaths(paths["root"]).ensure()
+    if not run_id or Path(run_id).name != run_id or run_id in (".", ".."):
+        raise ValueError("invalid run_id")
+    if not queue.claim(run_id):
+        return {"run_id": run_id, "status": "BUSY", "resumed": False,
+                "note": "another executor owns this run; poll get_run_status"}
+    handed_off = False
     try:
-        stage_log = json.loads(detail.get("notes") or "[]")
-    except json.JSONDecodeError:
-        stage_log = []
-    stage = last_stage(stage_log) or "CREATED"
-    artifact_dir = Path(detail["artifact_dir"] or (paths["runs"] / run_id / "artifacts"))
-    adapter = _GuardedAdapter(
-        pid=pid,
-        port=port,
-        project_name=str(detail["params"].get("project_name") or ""),
-        design_name=str(detail["params"].get("design_name") or ""),
-        setup_name=str(detail["params"].get("setup_name") or ""),
-        cuts=list(cuts or ["theta_phi0", "phi_theta90"]),
-        worker_timeout=worker_timeout,
-        sweep_name=sweep_name,
-        client=worker_client,
-    )
-    if not adapter.project_name or not adapter.design_name:
-        raise ValueError(
-            "run metadata lacks project/design; cannot resume without them"
-        )
+        with Store(paths["db"]) as store:
+            detail = store.get_run(run_id)
+        if not detail:
+            raise ValueError(f"unknown run_id: {run_id}")
+        stage = detail["status"]
+        if stage not in {"SOLVING", "SOLVED", "EXPORTING", "VALIDATING"}:
+            return {"run_id": run_id, "status": stage, "resumed": False,
+                    "note": ("run already has a terminal verdict; inspect its stage log"
+                             if stage in TERMINAL_STATUSES else "no confirmed submission to resume")}
+        _target(pid, port)
+        params = detail["params"]
+        if not params.get("project_name") or not params.get("design_name"):
+            raise ValueError("run metadata lacks project/design; cannot resume without them")
+        if stage == "SOLVING" and (params.get("pid"), params.get("port")) != (pid, port):
+            raise ValueError("verify solver activity on the original target before recovery")
+        run_json = paths["runs"] / run_id / "run.json"
+        original = json.loads(run_json.read_text(encoding="utf-8")) if run_json.is_file() else {}
+        if (detail["spec_version"] != spec["version"] or original.get("run_id", run_id) != run_id
+                or original.get("spec_sha256", spec_digest(spec)) != spec_digest(spec)):
+            return {"run_id": run_id, "status": stage, "resumed": False,
+                    "reason_code": "SPEC_MISMATCH", "note": "restore the original specification first"}
+        for field, value in (("cuts", cuts), ("sweep_name", sweep_name), ("frequency_ghz", frequency_ghz)):
+            if value is not None and field in original and original[field] != value:
+                raise ValueError(f"{field} differs from the submitted run")
+        payload = {
+            "run_id": run_id, "spec_sha256": spec_digest(spec),
+            "cuts": cuts or original.get("cuts"), "params": original.get("params", params),
+            "frequency_ghz": original.get("frequency_ghz", frequency_ghz),
+            "frequencies_ghz": original.get("frequencies_ghz"),
+        }
+        artifact_dir = Path(detail["artifact_dir"] or paths["runs"] / run_id / "artifacts")
 
-    def _resume_in_background() -> None:
-        store = Store(paths["db"])
-
-        def _on_completed(payload: dict[str, Any]) -> None:
-            commit_best(
-                paths["root"],
-                {
-                    "run_id": payload.get("run_id") or run_id,
-                    "spec_version": spec["version"],
-                    "metrics": payload.get("metrics") or {},
-                    "params": payload.get("params") or {},
-                    "feasible": bool(payload.get("feasible")),
-                },
-                spec,
+        def _adapter(_payload):
+            return _GuardedAdapter(
+                pid=pid, port=port, project_name=params["project_name"], design_name=params["design_name"],
+                setup_name=params.get("setup_name") or "Setup1", client=worker_client,
+                cuts=payload["cuts"] or ["theta_phi0", "phi_theta90"], worker_timeout=worker_timeout,
+                sweep_name=original.get("sweep_name", sweep_name),
+                farfield_setup=original.get("farfield_setup_name", params.get("farfield_setup_name")),
+                extra_setups=original.get("extra_setups", params.get("extra_setups")),
             )
 
-        try:
-            runner = CampaignRunner(
-                store=store,
-                adapter=adapter,
-                spec=spec,
-                run_id=run_id,
-                artifact_dir=artifact_dir,
-                cuts=list(cuts or ["theta_phi0", "phi_theta90"]),
-                frequency_ghz=frequency_ghz,
-                on_completed=_on_completed,
-            )
-            runner.resume(stage)
-        except Exception as exc:  # noqa: BLE001
+        def _on_completed(result):
+            commit_best(paths["root"], {
+                "run_id": run_id, "spec_version": spec["version"], "metrics": result.get("metrics") or {},
+                "params": result.get("params") or {}, "feasible": bool(result.get("feasible")),
+            }, spec)
+
+        def _resume_in_background():
             try:
-                store.set_status(
-                    run_id,
-                    "FAILED",
-                    notes=json.dumps([{"stage": "FAILED", "error": f"resume: {exc}"[:600]}]),
-                )
-            except Exception:
-                pass
-        finally:
-            store.close()
+                with Store(paths["db"]) as store:
+                    try:
+                        # Use exactly the daemon's submission and solver-idle checks.
+                        executor = RunDaemon(
+                            paths["root"], store_factory=Store, spec_loader=load_spec,
+                            adapter_factory=_adapter,
+                            runner_factory=lambda **kw: CampaignRunner(on_completed=_on_completed, **kw),
+                        )
+                        executor._execute(store, detail, payload)
+                    except Exception as exc:
+                        RunDaemon._stop(store, detail, "RESUME_ERROR", f"resume: {exc}"[:600])
+            finally:
+                queue.release(run_id)
 
-    thread = threading.Thread(target=_resume_in_background, name=f"resume-{run_id}", daemon=True)
-    thread.start()
-    return {
-        "run_id": run_id,
-        "status": "RUNNING",
-        "resumed_from": stage,
-        "artifact_dir": str(artifact_dir),
-        "note": "resuming from the save/export stage; no solve is started",
-    }
+        payload["extra_setups"] = original.get("extra_setups", params.get("extra_setups")) or []
+        thread = threading.Thread(target=_resume_in_background, name=f"resume-{run_id}", daemon=True)
+        thread.start()
+        handed_off = True
+        return {"run_id": run_id, "status": "RUNNING", "resumed_from": stage,
+                "artifact_dir": str(artifact_dir),
+                "note": "checking recovery evidence; no solve is started"}
+    finally:
+        if not handed_off:
+            queue.release(run_id)
 
 
 @mcp.resource("aedt://status")

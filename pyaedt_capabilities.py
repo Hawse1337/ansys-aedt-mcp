@@ -398,8 +398,10 @@ def _default_app_resolver(
     *, desktop: Any, project_name: str | None, design_name: str | None
 ) -> Any:
     from ansys.aedt.core import get_pyaedt_app
+    from pyaedt_backend import _call_on_verified_desktop
 
-    return get_pyaedt_app(
+    return _call_on_verified_desktop(
+        desktop, get_pyaedt_app,
         project_name=project_name,
         design_name=design_name,
         desktop=desktop,
@@ -985,7 +987,12 @@ class OfficialCapabilities:
                 if app_type == "Hfss"
                 else solution_type
             )
-        app = app_class(**kwargs)
+        if self._app_class_resolver is _default_app_class_resolver:
+            from pyaedt_backend import _call_on_verified_desktop
+
+            app = _call_on_verified_desktop(desktop, app_class, creating=True, **kwargs)
+        else:
+            app = app_class(**kwargs)
         self._apps.append(app)
         return {
             "target": self._target(target),
@@ -1139,6 +1146,30 @@ class OfficialCapabilities:
             )
         if setup_readback["applicable"] and not setup_readback["readback_confirmed"]:
             submission_warnings.append("Native HFSS solver/frequency readback was incomplete; inspect the setup and native profile.")
+        # Read before analyze_setup: a blocking solve can change is_solved on return.
+        ff_sphere_present: bool | None = None
+        try:
+            field_setups = getattr(app, "field_setup_names", None)
+            if isinstance(field_setups, (list, tuple)):
+                ff_sphere_present = bool(len(field_setups))
+        except Exception:
+            ff_sphere_present = None
+        solution_data_present_before_submit: bool | None = None
+        if setup_name:
+            try:
+                known = []
+                for setup_obj in (getattr(app, "setups", None) or []):
+                    if str(getattr(setup_obj, "name", "")) != str(setup_name):
+                        continue
+                    solved = getattr(setup_obj, "is_solved", None)
+                    if solved is not None:
+                        known.append(bool(solved))
+                if known:
+                    solution_data_present_before_submit = any(known)
+            except Exception:
+                # vendor internals can raise KeyError('HFSS Terminal Network') for
+                # Terminal/mixed designs; keep the evidence field inconclusive.
+                solution_data_present_before_submit = None
         submitted_at_utc = datetime.now(timezone.utc).isoformat()
         # HFSS in 2023 R1 has a blocking Analyze(setup) call and no desktop-wide
         # activity query. Report the native call mode so the campaign can proceed
@@ -1202,30 +1233,6 @@ class OfficialCapabilities:
         if after_errors is not None and before_errors is not None:
             new_errors = (Counter(after_errors) - Counter(before_errors)).elements()
             native_errors = [str(message)[:600] for message in new_errors][-10:]
-        # v1.5 additive evidence fields (None = could not determine)
-        ff_sphere_present: bool | None = None
-        try:
-            field_setups = getattr(app, "field_setup_names", None)
-            if isinstance(field_setups, (list, tuple)):
-                ff_sphere_present = bool(len(field_setups))
-        except Exception:
-            ff_sphere_present = None
-        solution_data_present_before_submit: bool | None = None
-        if setup_name:
-            try:
-                known = []
-                for setup_obj in (getattr(app, "setups", None) or []):
-                    if str(getattr(setup_obj, "name", "")) != str(setup_name):
-                        continue
-                    solved = getattr(setup_obj, "is_solved", None)
-                    if solved is not None:
-                        known.append(bool(solved))
-                if known:
-                    solution_data_present_before_submit = any(known)
-            except Exception:
-                # vendor internals can raise KeyError('HFSS Terminal Network') for
-                # Terminal/mixed designs; keep the evidence field inconclusive.
-                solution_data_present_before_submit = None
         return {
             "target": self._target(target),
             "started": started,

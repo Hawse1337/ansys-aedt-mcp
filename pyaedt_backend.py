@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 import threading
 import time
@@ -59,7 +61,16 @@ _SOLUTION_TYPES = {
 
 
 _ATTACH_LOCK = threading.RLock()
-_AUDITED_PYAEDT_VERSION = "1.10.0"
+_AUDITED_PYAEDT_VERSION = "1.12.0"
+# Source bytes in the reviewed PyPI pyaedt-1.12.0-py3-none-any wheel. The
+# attach hooks rely on private branches, including the local-only port check.
+_AUDITED_PYAEDT_SOURCES = {
+    "desktop.py": "09ec66c9ba85f805d96516d6f9fb3a46f063a7af30103e71129e716036238eb8",
+    "internal/grpc_plugin_dll_class.py": "022d3b8c6a836e563fd47beec7c23f5d0e2b9134ccd97e279cd03bce6bd45957",
+    "generic/settings.py": "5e9f6acee9f55df9d852b360a017aa23c2469f1306d1a66cb1d3900556a8a428",
+    "application/design.py": "9ae904aace15dfe5586fd2872e42673f367b5aac3a5addac061d508a9c1c4b32",
+    "generic/design_types.py": "b4cbe20a3a465a87a64efd1175b71fb71caf2f362739295590042facd7eed0ae",
+}
 
 
 def _clear_design_reports(app: Any) -> int:
@@ -207,13 +218,29 @@ def _existing_target_owner(kwargs: Mapping[str, Any]) -> tuple[int, float]:
 
 
 def _audited_desktop_module() -> Any:
-    from importlib.metadata import version
+    from importlib.metadata import distribution, version
     if version("pyaedt") != _AUDITED_PYAEDT_VERSION:
         raise BackendCommandError(
             f"attach-only protection was audited for PyAEDT {_AUDITED_PYAEDT_VERSION}; "
             "use that version or review the changed Desktop launch paths before enabling another version"
         )
+    root = Path(distribution("pyaedt").locate_file("ansys/aedt/core")).resolve()
+    for relative, digest in _AUDITED_PYAEDT_SOURCES.items():
+        try:
+            actual = hashlib.sha256((root / relative).read_bytes()).hexdigest()
+        except OSError as exc:
+            raise BackendCommandError(f"Cannot verify PyAEDT source: {relative}") from exc
+        if actual != digest:
+            raise BackendCommandError(f"PyAEDT source differs from the audited wheel: {relative}")
     import ansys.aedt.core.desktop as desktop_module
+    if (desktop_module.__version__ != _AUDITED_PYAEDT_VERSION
+            or Path(desktop_module.__file__).resolve() != root / "desktop.py"):
+        raise BackendCommandError("Imported PyAEDT Desktop does not match the audited installation")
+    # This dedicated broker can share AEDT with other clients. Keep the 1.12
+    # per-client release policy in effect through teardown, after construction.
+    desktop_module.settings.release_own_handles_only = True
+    if desktop_module.settings.release_own_handles_only is not True:
+        raise BackendCommandError("Cannot restrict PyAEDT release to this broker's handles")
     return desktop_module
 
 
@@ -243,31 +270,42 @@ def _pid_launch_hints(pid: int) -> tuple[int | None, bool]:
 @contextmanager
 def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
                          verified_owner: tuple[int, float] | None = None,
-                         grpc_port_hint: int | None = None, borrowed: bool = False):
+                         grpc_port_hint: int | None = None, borrowed: bool = False,
+                         reuse_only: Any = None):
     """Block the audited vendor fallback paths for this one Desktop constructor.
 
-    PyAEDT 1.10 can set new_desktop=True when its own session discovery misses a
+    PyAEDT 1.12 can set new_desktop=True when its own session discovery misses a
     port. Do not let a health check spawn AEDT. Restore methods on every exit;
     the broker serializes calls, and this process-local lock covers this patch.
     Arbitrary run_python_code calls are outside this narrow protection.
     """
+    def require_local_settings():
+        settings = module.settings
+        # 1.12 skips _validate_port entirely in remote mode. This applies to
+        # app and approved Builder constructors as well as the initial probe.
+        if (settings.grpc_local is not True or settings.grpc_listen_all is not False
+                or settings.remote_api is not False or settings.remote_rpc_session is not None
+                or settings.use_lsf_scheduler is not False):
+            raise BackendCommandError("remote/LSF settings are incompatible with this local attach-only broker")
+
+    require_local_settings()
     cls = module.Desktop
     names = ("_validate_port", "_Desktop__initialize", "_Desktop__dispatch_win32", "_Desktop__run_student", "check_starting_mode")
-    if borrowed:
-        names += ("_Desktop__init_desktop",)
+    if reuse_only is not None:
+        names += ("_check_if_initialized",)
     if not callable(getattr(module, "launch_aedt", None)) or any(not callable(getattr(cls, name, None)) for name in names):
         raise BackendCommandError("PyAEDT Desktop layout differs from the audited attach-only implementation")
-    old = {name: getattr(cls, name) for name in names}
-    old_launch = module.launch_aedt
-
-    def initialize_without_restore(desktop: Any):
-        # PyAEDT 1.10.0 normally calls RestoreWindow here, stealing the user's focus.
-        desktop.pyaedt_version = _AUDITED_PYAEDT_VERSION
-        desktop.aedt_version_id = desktop.odesktop.GetVersion()[0:6]
-        desktop.aedt_install_dir = desktop.odesktop.GetExeDir()
+    validated: tuple[Any, int] | None = None
 
     def refuse_launch(*args: Any, **options: Any):
         raise BackendCommandError("PyAEDT attempted a fallback launch; attach-only protection refused it")
+
+    def require_cached_desktop(desktop: Any):
+        # Design.__init__ calls Desktop(...). Reject a cache miss or another
+        # cached Desktop before PyAEDT can create/open a project there.
+        if desktop is not reuse_only or old["_check_if_initialized"](desktop) is not True:
+            raise BackendCommandError("PyAEDT did not reuse the verified Desktop")
+        return True
 
     def check_starting_mode(desktop: Any):
         if grpc_port_hint is not None:
@@ -282,6 +320,9 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
         return old["check_starting_mode"](desktop)
 
     def validate_port(desktop: Any):
+        nonlocal validated
+        validated = None
+        require_local_settings()
         if desktop.new_desktop or not desktop.port:
             raise BackendCommandError("PyAEDT attempted to allocate a desktop or change the explicit attach target")
         if kwargs.get("port") and desktop.port != kwargs["port"]:
@@ -298,9 +339,12 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
                 raise BackendCommandError("The selected AEDT listener changed before the attach handshake")
         else:
             _existing_target_owner({"new_desktop": False, "port": desktop.port})
+        validated = (desktop, desktop.port)
         return desktop.port
 
     def initialize(desktop: Any, new_desktop_required: bool | None = None):
+        nonlocal validated
+        require_local_settings()
         if desktop.new_desktop or new_desktop_required:
             refuse_launch()
         if not desktop.is_grpc_api:
@@ -316,22 +360,38 @@ def _attach_only_desktop(module: Any, kwargs: Mapping[str, Any], *,
             com = __import__("Ansys.Ansoft.CoreCOMScripting")
             desktop.COMUtil = com.Ansoft.CoreCOMScripting.Util.COMUtil
             return None
+        if (validated is None or validated[0] is not desktop or validated[1] != desktop.port
+                or getattr(desktop, "machine", None) not in (None, "", "localhost", "127.0.0.1", "::1")):
+            raise BackendCommandError("PyAEDT skipped or changed the validated local attach target")
+        validated = None
         return old["_Desktop__initialize"](desktop, new_desktop_required=False)
 
-    try:
-        module.launch_aedt = refuse_launch
+    with _ATTACH_LOCK:
+        old = {name: getattr(cls, name) for name in names}
+        old_launch = module.launch_aedt
+        settings = module.settings
         if borrowed:
-            cls._Desktop__init_desktop = initialize_without_restore
-        cls._validate_port = validate_port
-        cls.check_starting_mode = check_starting_mode
-        cls._Desktop__initialize = initialize
-        cls._Desktop__dispatch_win32 = refuse_launch
-        cls._Desktop__run_student = refuse_launch
-        yield
-    finally:
-        module.launch_aedt = old_launch
-        for name, method in old.items():
-            setattr(cls, name, method)
+            previous_focus = settings.activate_on_init, settings.restore_window_on_init
+        try:
+            module.launch_aedt = refuse_launch
+            if borrowed:
+                settings.activate_on_init = settings.restore_window_on_init = False
+                if settings.activate_on_init is not False or settings.restore_window_on_init is not False:
+                    raise BackendCommandError("Cannot preserve the selected AEDT window's focus")
+            if reuse_only is not None:
+                cls._check_if_initialized = require_cached_desktop
+            cls._validate_port = validate_port
+            cls.check_starting_mode = check_starting_mode
+            cls._Desktop__initialize = initialize
+            cls._Desktop__dispatch_win32 = refuse_launch
+            cls._Desktop__run_student = refuse_launch
+            yield
+        finally:
+            module.launch_aedt = old_launch
+            for name, method in old.items():
+                setattr(cls, name, method)
+            if borrowed:
+                settings.activate_on_init, settings.restore_window_on_init = previous_focus
 
 
 def _default_desktop_factory(*, _adopt_owner=None, **kwargs: Any) -> Any:
@@ -367,7 +427,7 @@ def _default_desktop_factory(*, _adopt_owner=None, **kwargs: Any) -> Any:
         # Post-attach checks below re-verify the returned PID and port.
         vendor_kwargs = dict(kwargs)
         if expected_port is not None:
-            # PyAEDT 1.10 rejects version+PID together (and PID-only needs a version). Attaching
+            # PyAEDT validates version and PID together. Attaching
             # by the verified gRPC port avoids both failure modes; the PID is still verified above
             # and below, and _attach_only_desktop keeps the session explicit.
             # Let PyAEDT discover the version from the already-running session. Passing the
@@ -380,9 +440,6 @@ def _default_desktop_factory(*, _adopt_owner=None, **kwargs: Any) -> Any:
         if configured_port is not None:
             vendor_kwargs["non_graphical"] = actual_non_graphical
         module = _audited_desktop_module()
-        settings = module.settings
-        if settings.remote_rpc_session or settings.use_lsf_scheduler:
-            raise BackendCommandError("remote/LSF settings are incompatible with this local attach-only broker")
         with _attach_only_desktop(module, kwargs, verified_owner=(expected_pid, expected_started),
                                   grpc_port_hint=expected_port, borrowed=_adopt_owner is not None):
             desktop = module.Desktop(**vendor_kwargs)
@@ -395,42 +452,49 @@ def _default_desktop_factory(*, _adopt_owner=None, **kwargs: Any) -> Any:
         actual_pid, actual_started = _existing_target_owner({"new_desktop": False, "aedt_process_id": expected_pid})
         if (actual_pid, actual_started) != (expected_pid, expected_started):
             raise BackendCommandError("AEDT process identity changed during attach; no project operation was performed")
+        desktop._guard_attach_identity = (expected_pid, expected_started, expected_port)
+        desktop._guard_borrowed = _adopt_owner is not None
         return desktop
 
 
-def _default_hfss_factory(**kwargs: Any) -> Any:
-    """Construct an app object without letting PyAEDT launch a fallback AEDT.
-
-    App constructors create their own Desktop session; without the attach-only wrapper a
-    multi-version host can make PyAEDT choose a different version and silently spawn an
-    unmanaged AEDT. Bind to the verified PID/port and keep the wrapper installed.
-    """
-    expected_pid, expected_started = _existing_target_owner(kwargs)
-    configured_port, _ = _pid_launch_hints(expected_pid)
-    expected_port = kwargs.get("port") or configured_port
-    if expected_port is None:
-        raise BackendCommandError(
-            "HFSS app construction requires a verified gRPC port; refusing an implicit launch"
-        )
-    if not isinstance(expected_port, int) or expected_port <= 0:
-        raise BackendCommandError("gRPC port must be a positive integer")
-    vendor_kwargs = dict(kwargs)
-    vendor_kwargs.pop("aedt_process_id", None)
-    # Attach by port and let PyAEDT discover the version; version+port can raise the
-    # spurious "version specified ... doesn't correspond to the pid" error.
-    vendor_kwargs.pop("version", None)
-    vendor_kwargs.update({"machine": "localhost", "port": expected_port})
+def _call_on_verified_desktop(
+    desktop: Any, factory: Callable[..., Any], /, *, creating: bool = False, **kwargs: Any
+) -> Any:
+    """Run a real app constructor or resolver on the already verified broker object."""
+    identity = getattr(desktop, "_guard_attach_identity", None)
+    if not identity:
+        raise BackendCommandError("Application construction requires a verified Desktop")
+    pid, started, port = identity
+    if (not port or kwargs.get("new_desktop", False) is not False
+            or kwargs.get("aedt_process_id", pid) != pid or kwargs.get("port", port) != port
+            or kwargs.get("machine") not in (None, "", "localhost", "127.0.0.1", "::1")):
+        raise BackendCommandError("Application target differs from the verified local Desktop")
     module = _audited_desktop_module()
-    with _attach_only_desktop(
-        module,
-        kwargs,
-        verified_owner=(expected_pid, expected_started),
-        grpc_port_hint=expected_port,
-    ):
-        from ansys.aedt.core import Hfss
 
-        app = Hfss(**vendor_kwargs)
-    return app
+    def check_identity():
+        if (module._desktop_sessions.get(pid) is not desktop or len(module._desktop_sessions) != 1
+                or desktop.aedt_process_id != pid or desktop.port != port
+                or _existing_target_owner({"new_desktop": False, "aedt_process_id": pid}) != (pid, started)
+                or desktop.odesktop.GetProcessID() != pid):
+            raise BackendCommandError("The verified Desktop or its process identity changed")
+
+    with _attach_only_desktop(module, {"port": port}, verified_owner=(pid, started),
+                              grpc_port_hint=port, reuse_only=desktop,
+                              borrowed=desktop._guard_borrowed and not creating):
+        check_identity()
+        app = factory(**kwargs)
+        check_identity()
+        if app is not None and getattr(app, "desktop_class", None) is not desktop:
+            raise BackendCommandError("Application does not belong to the verified Desktop")
+        return app
+
+
+def _default_hfss_factory(desktop: Any, *, creating: bool = False, **kwargs: Any) -> Any:
+    """Reuse the already attached Desktop without a second discovery or connection."""
+    from ansys.aedt.core import Hfss
+
+    kwargs.pop("version", None)
+    return _call_on_verified_desktop(desktop, Hfss, creating=creating, **kwargs)
 
 
 def _assert_app_on_verified_desktop(app: Any, desktop: Any) -> None:
@@ -528,7 +592,7 @@ class PyAedtBackend:
         # Enforcement only applies to the real PyAEDT client; tests inject a fake factory.
         self._real_aedt = desktop_factory is None
         self._desktop_factory = desktop_factory or _default_desktop_factory
-        self._hfss_factory = hfss_factory or _default_hfss_factory
+        self._hfss_factory = hfss_factory
         self._wr90_builder = wr90_builder or _default_wr90_builder
         self._official = official_capabilities or OfficialCapabilities()
         self._maxwell = MaxwellCapabilities(app_resolver=self._official._resolve_app)
@@ -731,7 +795,7 @@ class PyAedtBackend:
 
     @staticmethod
     def _desktop_project_file(desktop: Any) -> str | None:
-        # PyAEDT 1.10: project_file is not a Desktop attribute; use active_project_name plus
+        # PyAEDT 1.12: project_file is not a Desktop attribute; use active_project_name plus
         # project_path(name). Keep project_file as a fallback for fakes/older builds.
         name = getattr(desktop, "active_project_name", None)
         if callable(name):
@@ -857,6 +921,13 @@ class PyAedtBackend:
         command: str,
         arguments: Mapping[str, Any],
     ) -> dict[str, Any]:
+        if command == "analysis_status" and arguments.get("desktop_only") is True:
+            from aedt_guard.adoption import solver_running
+            desktop = self._desktop_for(target)
+            running = solver_running(desktop.odesktop)
+            if running is None:
+                raise BackendCommandError("Cannot verify native desktop solver activity")
+            return {"running": running}
         if command in ("export_saved_fields", "export_saved_results"):
             return self._export_snapshot(target, arguments, fields_only=command == "export_saved_fields")
         if command == "build_wr90_waveguide":
@@ -935,7 +1006,12 @@ class PyAedtBackend:
         app_key = (project_name, design_name, kwargs.get("solution_type"))
         app = self._apps.get(app_key)
         if app is None:
-            app = self._hfss_factory(**kwargs)
+            if self._hfss_factory is None:
+                app = _default_hfss_factory(self._desktop, creating=command in {
+                    "create_hfss_design", "build_wr90_waveguide",
+                }, **kwargs)
+            else:
+                app = self._hfss_factory(**kwargs)
             _assert_app_on_verified_desktop(app, self._desktop)
             self._apps[app_key] = app
         if command == "build_wr90_waveguide":
@@ -955,13 +1031,27 @@ class PyAedtBackend:
             if not isinstance(blocking, bool):
                 raise BackendCommandError("blocking must be a boolean")
             setup_name = kwargs["setup"]
-            started = bool(app.analyze_setup(name=setup_name, blocking=blocking))
+            # PyAEDT 1.12 calls Analyze(name) on 2023 R1. Only ordinary
+            # HFSS setups use that blocking API, Optimetrics has its own path.
+            native_blocking = (
+                getattr(self._desktop, "aedt_version_id", None) == "2023.1"
+                and getattr(app, "design_type", None) == "HFSS"
+                and setup_name in app.get_setups()
+            )
+            settings = {}
+            if arguments.get("num_cores") is not None:
+                cores = arguments["num_cores"]
+                if type(cores) is not int or cores < 1:
+                    raise BackendCommandError("num_cores must be a positive integer")
+                settings = {"cores": cores, "tasks": 1, "use_auto_settings": False}
+            started = bool(app.analyze_setup(name=setup_name, blocking=blocking or native_blocking, **settings))
             return {
                 "target": _target_dict(target),
                 "project_name": project_name,
                 "design_name": design_name,
                 "setup_name": setup_name,
                 "blocking": blocking,
+                "native_blocking": native_blocking,
                 "started": started,
                 "solver_completion_confirmed": False,
                 "convergence_confirmed": False,
@@ -1007,7 +1097,10 @@ class PyAedtBackend:
         if command == "set_infinite_sphere":
             return self._set_infinite_sphere(app, target, arguments)
 
-        running = bool(_read_value(app, "are_there_simulations_running"))
+        activity = _read_value(app, "are_there_simulations_running")
+        if type(activity) not in (int, float, bool) or not math.isfinite(activity) or activity < 0:
+            raise BackendCommandError("Cannot verify native desktop solver activity")
+        running = bool(activity)
         setups = list(app.get_setups())
         return {
             "target": _target_dict(target),
@@ -1149,13 +1242,15 @@ class PyAedtBackend:
 
         probe = {name: self._probe_solution_data(app, name) for name in setups}
         missing = [name for name, ok in probe.items() if ok is False]
+        unknown = [name for name, ok in probe.items() if ok is None]
         return {
             "target": _target_dict(target),
             "saved": True,
             "saved_at_utc": datetime.now(timezone.utc).isoformat(),
             "setup_solution_data": probe,
             "incomplete_setups": missing,
-            "solution_data_complete": not missing and all(v is not False for v in probe.values()),
+            "unverified_setups": unknown,
+            "solution_data_complete": False if missing else None if unknown else True,
             "note": "True = solution data present for that setup; None = could not determine. "
                     "Incomplete setups mean the run must not be reported as COMPLETED.",
         }
@@ -1942,10 +2037,10 @@ class PyAedtBackend:
         try:
             if design not in desktop.design_list(clone.stem) or desktop.design_type(clone.stem, design) != "HFSS":
                 raise BackendCommandError("Select an existing HFSS design in the saved project")
-            app = self._hfss_factory(
-                project=str(clone), design=design,
-                **self._connection_kwargs(self._bound_target or target),
-            )
+            kwargs = self._connection_kwargs(self._bound_target or target)
+            kwargs.update(project=str(clone), design=design)
+            app = (_default_hfss_factory(desktop, **kwargs) if self._hfss_factory is None
+                   else self._hfss_factory(**kwargs))
             _assert_app_on_verified_desktop(app, desktop)
             confirm_snapshot(app.oproject)
             if app.design_name != design:
@@ -1985,6 +2080,26 @@ class PyAedtBackend:
         # CloseProjectNoForce operation refuses to close a running project.
         legacy_no_force = getattr(desktop, "aedt_version_id", None) == "2023.1" and not save
         available = [str(item) for item in _read_value(desktop, "project_list")]
+        expected = arguments.get("expected_project_paths")
+        if expected is not None:
+            if (not isinstance(expected, dict) or set(expected) != set(project_names)
+                    or len(set(project_names)) != len(project_names)):
+                raise BackendCommandError("expected_project_paths must cover every distinct project")
+            # Verify the entire batch before the first close. Matching a stem alone
+            # could discard an operator's unrelated project of the same name.
+            for name in project_names:
+                path = expected[name]
+                if (name not in available or not isinstance(path, str) or not Path(path).is_absolute()
+                        or Path(path).suffix.lower() != ".aedt" or Path(path).stem != name):
+                    raise BackendCommandError("Cannot verify the exact project requested for cleanup")
+                location = desktop.project_path(name)
+                if not isinstance(location, (str, Path)) or not Path(location).is_absolute():
+                    raise BackendCommandError("Cannot determine the open project path")
+                actual = Path(location)
+                if actual.suffix.lower() != ".aedt":
+                    actual /= name + ".aedt"
+                if actual.resolve() != Path(path).resolve():
+                    raise BackendCommandError("Open project path does not match expected_project_paths")
         closed = []
         not_found = []
         for raw_name in project_names:

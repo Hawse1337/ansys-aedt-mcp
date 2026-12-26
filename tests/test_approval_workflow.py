@@ -350,6 +350,9 @@ def test_approve_candidate_from_long_local_path(tmp_path, monkeypatch):
     nested = tmp_path
     while len(str(nested)) < 275:
         nested = nested / "candidate-source-history"
+    # Use Windows' extended path for this fixture even on hosts with MAX_PATH enabled.
+    if sys.platform == "win32" and len(nested.drive) == 2:
+        nested = Path("\\\\?\\" + str(nested))
     try:
         nested.mkdir(parents=True)
     except OSError as exc:

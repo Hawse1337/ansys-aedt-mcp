@@ -7,11 +7,12 @@ import os
 import tempfile
 import time
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
 import mcp_server
-from aedt_guard.daemon import DaemonPaths, RunDaemon
+from aedt_guard.daemon import DaemonPaths, RunDaemon, spec_digest
 from aedt_guard.store import Store
 
 
@@ -82,6 +83,14 @@ class DaemonHelperTests(unittest.TestCase):
         self.paths.release("r1")
         self.assertTrue(self.paths.claim("r1"))
 
+    def test_failed_request_publication_does_not_replace_or_leak_a_partial_job(self):
+        self.paths.write_request({"run_id": "x", "pid": 1})
+        with mock.patch("aedt_guard.daemon.os.replace", side_effect=OSError("locked")):
+            with self.assertRaises(OSError):
+                self.paths.write_request({"run_id": "x", "pid": 2})
+        self.assertEqual(self.paths.list_requests(), [("x", {"run_id": "x", "pid": 1})])
+        self.assertEqual(list(self.paths.requests.iterdir()), [self.paths.request_path("x")])
+
     def test_heartbeat_liveness(self):
         self.assertFalse(self.paths.alive()["alive"])
         self.paths.write_heartbeat()
@@ -103,6 +112,33 @@ class DaemonHelperTests(unittest.TestCase):
         self.assertFalse(self.paths.acquire_singleton())
         self.paths.release_singleton()
         self.assertFalse(self.paths.lock.exists())
+
+    def test_busy_refreshes_heartbeat_during_blocking_solve(self):
+        with mock.patch("aedt_guard.daemon.HEARTBEAT_FRESH_S", .06):
+            with self.paths.busy("long"):
+                first = self.paths.read_heartbeat()["updated_ts"]
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and self.paths.read_heartbeat()["updated_ts"] <= first:
+                    time.sleep(.01)
+                self.assertGreater(self.paths.read_heartbeat()["updated_ts"], first)
+                self.assertEqual(self.paths.read_heartbeat()["current_run"], "long")
+
+    def test_reused_pid_permits_takeover_but_an_old_live_owner_does_not(self):
+        self.paths.lock.write_text(json.dumps({"pid": os.getpid(), "at": 1}), encoding="utf-8")
+        self.assertFalse(self.paths.acquire_singleton())
+        self.paths.lock.write_text(json.dumps({"pid": os.getpid(), "create_time": 1}), encoding="utf-8")
+        self.assertTrue(self.paths.acquire_singleton())
+
+    def test_unreadable_ownership_is_not_replaced_or_removed(self):
+        claim = self.paths.claims / "a.json"
+        for path in (self.paths.lock, claim):
+            path.write_text("{", encoding="utf-8")
+        self.assertFalse(self.paths.acquire_singleton())
+        self.assertFalse(self.paths.claim("a"))
+        self.paths.release("a")
+        self.paths.release_singleton()
+        self.assertEqual(claim.read_text(), "{")
+        self.assertEqual(self.paths.lock.read_text(), "{")
 
 
 class RunDaemonTests(unittest.TestCase):
@@ -154,7 +190,107 @@ class RunDaemonTests(unittest.TestCase):
         self.assertEqual(result["status"], "skipped_claimed")
         self.assertEqual(self.records, [])
 
+    def test_claimed_head_does_not_block_queue_or_spin_once_mode(self):
+        paths = self.daemon.paths
+        paths.write_request({"run_id": "a"})
+        paths.write_request({"run_id": "b"})
+        self.assertTrue(paths.claim("a"))
+        self.assertEqual(self.daemon.poll_once()["run_id"], "b")
+        self.assertTrue(paths.request_path("a").exists())
+        with mock.patch.object(self.daemon, "recover", side_effect=[[], AssertionError("spin")]):
+            self.daemon.serve(once=True)
+        self.assertEqual(self.records, [("run",)])
 
+    def test_queued_recovery_preserves_original_parameters_and_resumes_once(self):
+        req = {"run_id": "stuck", "pid": 503, "setup_name": "S23", "frequencies_ghz": [26, 28]}
+        self.daemon.paths.write_request(req)
+        self.assertEqual(self.daemon.recover(), [])
+        with mock.patch.object(self.daemon, "runner_factory", wraps=self.daemon.runner_factory) as make:
+            self.assertEqual(self.daemon.poll_once()["status"], "COMPLETED")
+            self.assertEqual(make.call_args.kwargs["adapter"]["payload"], req)
+            self.assertEqual(make.call_args.kwargs["frequencies"], [26, 28])
+        self.assertIsNone(self.daemon.poll_once())
+        self.assertEqual(self.records, [("resume", "EXPORTING")])
+
+    def test_orphan_rechecks_status_under_claim(self):
+        with mock.patch.object(FakeStore, "get_run", return_value={"status": "COMPLETED"}):
+            self.assertEqual(self.daemon.recover(), [])
+        self.assertFalse(self.records)
+
+    def test_orphan_restores_saved_cuts_and_frequencies(self):
+        source = self.campaign / "runs" / "stuck" / "run.json"
+        source.parent.mkdir(parents=True)
+        original = {"run_id": "stuck", "project": "p", "design": "d", "setup": "Setup1",
+                    "extra_setups": ["ff"], "cuts": ["h"], "sweep_name": "sweep",
+                    "farfield_setup_name": "ff", "frequency_ghz": 28, "frequencies_ghz": [27, 28]}
+        source.write_text(json.dumps(original), encoding="utf-8")
+        with mock.patch.object(self.daemon, "runner_factory", wraps=self.daemon.runner_factory) as make:
+            self.daemon.recover()
+            args = make.call_args.kwargs
+            self.assertEqual(args["frequencies"], [27, 28])
+            self.assertEqual(args["cuts"], ["h"])
+            self.assertEqual(args["adapter"]["payload"]["farfield_setup_name"], "ff")
+            self.assertEqual(args["adapter"]["payload"]["extra_setups"], ["ff"])
+            self.assertEqual(args["adapter"]["payload"]["sweep_name"], "sweep")
+
+    def test_recovery_does_not_finalize_incomplete_or_rejected_submissions(self):
+        for stage, started, setups in [("SOLVING", True, ["extra"]), ("SOLVING", False, []),
+                                      ("UNKNOWN", True, [])]:
+            detail = {"run_id": "x", "status": stage, "notes": json.dumps([{"stage": stage, "started": started}])}
+            self.daemon.paths.write_request({"run_id": "x", "extra_setups": setups})
+            with mock.patch.object(FakeStore, "get_run", return_value=detail), \
+                    mock.patch.object(FakeStore, "set_status", create=True), \
+                    mock.patch.object(self.daemon, "adapter_factory") as factory:
+                self.assertEqual(self.daemon.poll_once()["reason_code"], "SUBMISSION_UNCONFIRMED")
+                factory.assert_not_called()
+        self.assertFalse(self.records)
+
+    def test_startup_error_leaves_request_claimable(self):
+        self.daemon.paths.write_request({"run_id": "x"})
+        with mock.patch.object(self.daemon, "_open_store", side_effect=OSError("busy")):
+            with self.assertRaises(OSError):
+                self.daemon.poll_once()
+        self.assertEqual(self.daemon.poll_once()["run_id"], "x")
+
+    def test_missing_store_record_is_not_a_new_request(self):
+        self.daemon.paths.write_request({"run_id": "missing"})
+        with mock.patch.object(FakeStore, "get_run", return_value=None):
+            self.assertEqual(self.daemon.poll_once()["status"], "skipped_missing")
+        self.assertFalse(self.records)
+
+    def test_recovery_requires_a_confirmed_submission_and_solver_idle(self):
+        for stage, observed in (("PREPARED", {}), ("SOLVING_EXTRA", {}),
+                                ("SOLVING", {"timed_out": True, "running": True}),
+                                ("SOLVING", {})):
+            with self.subTest(stage=stage, observed=observed):
+                detail = {"run_id": "a", "status": stage, "notes": json.dumps([{"stage": stage}])}
+                self.daemon.paths.write_request({"run_id": "a"})
+                with mock.patch.object(FakeStore, "get_run", return_value=detail), \
+                        mock.patch.object(FakeStore, "set_status", create=True) as update, \
+                        mock.patch.object(self.daemon, "adapter_factory") as factory:
+                    factory.return_value.wait.return_value = observed
+                    self.assertEqual(self.daemon.poll_once()["status"], "RECOVERY_REQUIRED")
+                    self.assertEqual(json.loads(update.call_args.kwargs["notes"])[0]["stage"], stage)
+        self.assertFalse(self.records)
+
+    def test_spec_digest_catches_same_version_edits_and_database_drift(self):
+        spec = self.daemon.spec_loader(self.campaign / "design_spec.json")
+        self.assertEqual(spec_digest(spec), spec_digest(dict(reversed(list(spec.items())))))
+        for changed, version in ((dict(spec, project="other"), spec["version"]), (spec, -1)):
+            detail = {"run_id": "x", "status": "CREATED", "spec_version": version}
+            self.daemon.paths.write_request({"run_id": "x", "spec_sha256": spec_digest(changed),
+                                             "spec_version": spec["version"]})
+            with mock.patch.object(FakeStore, "get_run", return_value=detail), \
+                    mock.patch.object(FakeStore, "set_status", create=True) as update, \
+                    mock.patch.object(self.daemon, "adapter_factory") as factory:
+                result = self.daemon.poll_once()
+                self.assertEqual(result["reason_code"], "SPEC_MISMATCH")
+                self.assertIs(json.loads(update.call_args.kwargs["notes"])[-1]["submitted"], False)
+                factory.assert_not_called()
+        self.assertFalse(self.records)
+
+
+@pytest.mark.usefixtures("idle_test_machine")
 class EnqueueTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.getcwd())
@@ -186,6 +322,39 @@ class EnqueueTests(unittest.TestCase):
         self.assertEqual(payload["pid"], 1)
         self.assertEqual(payload["solver_settings"]["effective"]["num_cores"], 2)
         self.assertTrue(Path(payload["run_token"]).is_file())
+
+    def test_slow_daemon_owns_request_before_fallback(self):
+        queue = DaemonPaths(self.campaign)
+
+        def slow_start(root):
+            run_id, _ = queue.list_requests()[0]
+            self.assertTrue(queue.claim(run_id))
+            return False
+
+        with mock.patch.object(mcp_server, "_ensure_daemon", side_effect=slow_start), \
+                mock.patch.object(mcp_server.threading, "Thread") as thread:
+            response = mcp_server.submit_guarded_run(
+                self.campaign, "lens", "Lens", "Setup1", pid=1, timeout_s=5.0,
+            )
+            self.assertEqual(response["status"], "QUEUED")
+            thread.assert_not_called()
+            self.assertTrue(Path(queue.list_requests()[0][1]["run_token"]).is_file())
+
+    def test_fallback_claim_is_exclusive_until_cleanup(self):
+        queue = DaemonPaths(self.campaign)
+        with mock.patch.object(mcp_server, "_ensure_daemon", return_value=False), \
+                mock.patch.object(mcp_server.threading, "Thread") as thread, \
+                mock.patch.object(mcp_server, "CampaignRunner") as runner:
+            response = mcp_server.submit_guarded_run(
+                self.campaign, "lens", "Lens", "Setup1", pid=1, timeout_s=5.0,
+            )
+            run_id = response["run_id"]
+            self.assertFalse(queue.claim(run_id))
+            thread.call_args.kwargs["target"]()
+            runner.return_value.run.assert_called_once()
+            self.assertEqual(queue.list_requests(), [])
+            self.assertFalse(queue.claim(run_id, require_request=True))
+            self.assertTrue(queue.claim(run_id))
 
     def test_submit_falls_back_to_thread_without_daemon(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"

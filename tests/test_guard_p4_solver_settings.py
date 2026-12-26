@@ -8,6 +8,7 @@ os.environ.setdefault("AEDT_GUARD_NO_DAEMON", "1")
 import tempfile
 import time
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -100,6 +101,7 @@ class SolverSettingsTests(unittest.TestCase):
             resolve_solver_settings(spec, num_tasks=-2)
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class SolverSettingsWiringTests(unittest.TestCase):
     def setUp(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"
@@ -181,7 +183,8 @@ class SolverSettingsWiringTests(unittest.TestCase):
                 self.campaign, "lens", "Lens", "Setup1", pid=1,
                 poll_interval_s=0.01, timeout_s=5.0,
             )
-            self._wait(submitted["run_id"])
+            status = self._wait(submitted["run_id"])
+            self.assertEqual(status["status"], "COMPLETED", status)
         analyze = next(args for cmd, args in self.calls if cmd == "analyze_design")
         self.assertEqual(analyze["num_cores"], 4)
 

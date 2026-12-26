@@ -1,5 +1,6 @@
 import json
 import unittest
+import pytest
 
 import mcp_server
 
@@ -42,6 +43,7 @@ class FakeLauncher:
         return {"pid": 202, "port": kwargs["port"] or 55000, "version": "2026.1"}
 
 
+@pytest.mark.usefixtures("idle_test_machine")
 class McpToolTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.original_worker = mcp_server.worker_client
