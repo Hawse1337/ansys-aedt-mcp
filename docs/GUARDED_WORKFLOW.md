@@ -211,23 +211,26 @@ CREATED → PREPARED → SOLVING → SOLVED → EXPORTING → VALIDATING → COM
 
 ## 5D. 求解并行度（核数 / 任务数 / GPU）（v1.12）
 
-控制面与频点一致，三层：
+以下示例为作业指定固定核数。
 
 ```json
-"execution_policy": {
-  "num_cores": 8, "num_tasks": 1, "num_gpus": 0,
-  "max_total_cores": 32,
-  "enforce_cpu_budget": false
+{
+  "execution_policy": {
+    "num_cores": 8, "num_tasks": 1,
+    "max_total_cores": 32,
+    "enforce_cpu_budget": false
+  }
 }
 ```
 
 | 层 | 写法 | 说明 |
 |---|---|---|
-| campaign 默认 | spec 的 `execution_policy` | 不写 = 不向 HFSS 传参（老行为不变） |
+| campaign 默认 | spec 的 `execution_policy` | 开启并发且省略核数和任务数时，调度器可按余量分配核数 |
 | 单次覆盖 | `submit_guarded_run(num_cores=16, num_tasks=2)` | 只影响这一次；`resume` 同样接受 |
 | 边界 | `max_total_cores` / 逻辑核数 | 默认**收敛并警告**；`enforce_cpu_budget=true` → 报 `E_CORE_BUDGET` |
 
-- `cores × tasks` 为总核数；`num_gpus=0` 不会发送（HFSS 只接受正整数或空）；
+- `cores × tasks` 为总核数。无需 GPU 时省略 `num_gpus`。
+- 串行扫频时设置 `frequency_distribution="serial"`，只能使用单个 CPU 求解任务。要[自动分配核数](RESOURCE_SCHEDULING.md#串行扫频时自动分配核数)，开启并发并在规格和提交时均省略 `num_cores` 和 `num_gpus`。`num_tasks` 可以省略或设为 `1`。关闭并发后，此配置沿用单核默认值。
 - 解析结果回显在 `submit_guarded_run` 与 `get_run_status` 的 `solver_settings`（requested/effective/warnings）；
 - 求解并行度**不进入 cache_key**（结果与并行度无关，已用实测验证）；
 - 没有 HPC 许可却设 `tasks>1` 时不会静默失败：HFSS 的报错原样带回。

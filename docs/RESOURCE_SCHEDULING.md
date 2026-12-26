@@ -26,6 +26,26 @@
 
 这些数值用于启动前判断。实际内存可能超过估算，程序不会更改进程优先级或强制限速。模型在自适应网格阶段可能出现峰值，应按已知峰值留余量。自带求解代码的 Builder 仍执行已批准的参数；要让调度器直接分配核数，使用分离的受控求解，省略 `num_cores` 与 `num_tasks`。显式核数先按求解规格解析，在调度阶段不会被静默缩小。
 
+## 串行扫频时自动分配核数
+
+「允许并发」控制同时运行的作业数。`frequency_distribution="serial"` 控制单个 HFSS 作业如何处理频点。HFSS 逐个计算频点时，每个频点仍可使用多个 CPU 核。
+
+在受控求解规格的 `execution_policy` 中加入下列设置，或在 `submit_guarded_run` 中传入 `frequency_distribution="serial"`。请保留规格中的其他预算和限制。
+
+```json
+{
+  "execution_policy": {
+    "frequency_distribution": "serial"
+  }
+}
+```
+
+- **自动分配**。在规格和提交参数中都省略 `num_cores`。`num_tasks` 可以省略或设为 `1`。勾选「允许并发」后，调度器在启动前按 CPU 余量选择核数，受面板「默认核数」和规格 `max_total_cores` 限制。例如，上限为 4 核、当前仅余 2 核且其他条件满足时，求解使用 2 核。
+- **固定分配**。显式指定 `num_cores` 时沿用规格解析后的核数。需要固定 4 核时填写 `num_cores=4`。如果解析后仍需 4 核而当前仅余 2 核，作业会等待。
+- **关闭并发**。仅设置串行扫频时沿用单核默认值，同时最多运行一个作业。
+
+以上三种情况均只使用一个 CPU 求解任务。请省略 `num_gpus`。显式填写 `num_tasks=1` 不影响自动分配。
+
 ## 从 Aster 启动并行粗筛
 
 1. 使用定制 MCP 的 `get_resource_status` 读取 `policy`、`available_slots`、`jobs` 和 `reason`。AI 可以按余量减少派单，不能通过此工具更改操作员设置。

@@ -101,8 +101,15 @@ class SolverSettingsTests(unittest.TestCase):
             resolve_solver_settings(spec, num_tasks=-2)
 
 
-@pytest.mark.usefixtures("idle_test_machine")
 class SolverSettingsWiringTests(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _logical_cpus(self, idle_test_machine, monkeypatch):
+        # Submission checks os.cpu_count() before the scheduler samples the machine.
+        from aedt_guard import resources
+
+        logical_cores = resources._sample()["logical_cores"]
+        monkeypatch.setattr(mcp_server.os, "cpu_count", lambda: logical_cores)
+
     def setUp(self):
         os.environ["AEDT_GUARD_NO_DAEMON"] = "1"
         self.tmp = tempfile.TemporaryDirectory(dir=os.getcwd())
@@ -187,6 +194,25 @@ class SolverSettingsWiringTests(unittest.TestCase):
             self.assertEqual(status["status"], "COMPLETED", status)
         analyze = next(args for cmd, args in self.calls if cmd == "analyze_design")
         self.assertEqual(analyze["num_cores"], 4)
+
+    def test_serial_auto_status_reports_the_grant_after_policy_changes(self):
+        from aedt_guard.resources import update_policy
+
+        update_policy({"enabled": True, "cores_per_job": 5})
+        with mock.patch.object(mcp_server.worker_client, "execute", side_effect=self._fake_execute):
+            submitted = mcp_server.submit_guarded_run(
+                self.campaign, "lens", "Lens", "Setup1", pid=1,
+                poll_interval_s=0.01, timeout_s=5.0, frequency_distribution="serial",
+            )
+            status = self._wait(submitted["run_id"])
+        self.assertEqual(status["status"], "COMPLETED", status)
+        self.assertIsNone(submitted["solver_settings"]["total_cores"])
+        update_policy({"enabled": False})
+        recorded = mcp_server.get_run_status(self.campaign, submitted["run_id"])
+        self.assertEqual(recorded["resource_allocation"]["cores"], 5)
+        self.assertEqual(recorded["solver_settings"]["total_cores"], 5)
+        self.assertEqual(recorded["solver_settings"]["effective"]["num_tasks"], 1)
+        self.assertIsNone(recorded["solver_settings"]["requested"]["num_cores"])
 
     def test_solver_settings_do_not_change_cache_key(self):
         with mock.patch.object(mcp_server.worker_client, "execute", side_effect=self._fake_execute):

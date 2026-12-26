@@ -3232,9 +3232,11 @@ def get_run_status(campaign_dir: str, run_id: str | None = None) -> dict[str, An
                 stage_log = json.loads(detail["notes"])
             except json.JSONDecodeError:
                 stage_log = [{"stage": detail.get("status"), "note": detail["notes"]}]
-    solver_settings = None
+    solver_settings = next((stage["solver_settings"] for stage in stage_log
+                            if isinstance(stage, dict) and stage.get("stage") == "PREPARED"
+                            and isinstance(stage.get("solver_settings"), dict)), None)
     run_json = paths["runs"] / run_id / "run.json"
-    if run_json.is_file():
+    if solver_settings is None and run_json.is_file():
         try:
             solver_settings = json.loads(run_json.read_text(encoding="utf-8")).get("solver_settings")
         except (json.JSONDecodeError, OSError):

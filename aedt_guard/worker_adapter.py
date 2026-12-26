@@ -63,18 +63,21 @@ class GuardedAdapter:
         from .resources import Lease
 
         policy = spec.get("execution_policy", {})
+        requested = self.solver_settings.get("total_cores")
+        serial_auto = requested is None and self.solver_settings.get("frequency_distribution") == "serial"
         ticket = Lease(
             f"{self.design_name} · {self.setup_name} · {run_id}",
             pid=self.pid, port=self.port, key="guarded:" + run_id,
-            cores=self.solver_settings.get("total_cores"),
+            cores=requested, single_core_when_disabled=serial_auto,
             core_cap=policy.get("max_total_cores"),
             memory_gb=policy.get("estimated_memory_gb"),
             timeout_s=min(300, max(0, timeout_s)),
         ).acquire()
         self.allocated = ticket.enabled
-        if ticket.enabled and not self.solver_settings.get("total_cores"):
+        if requested is None and (ticket.enabled or serial_auto):
+            effective = {**self.solver_settings.get("effective", {}), "num_cores": ticket.cores, "num_tasks": 1}
             self.solver_settings = {**self.solver_settings, "total_cores": ticket.cores,
-                                    "effective": {"num_cores": ticket.cores, "num_tasks": 1}}
+                                    "effective": effective}
         return ticket
 
     def _call(self, command: str, arguments: dict[str, Any]) -> dict[str, Any]:

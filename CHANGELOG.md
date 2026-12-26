@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.8.8 - 2026-12-27
+
+- Allow guarded HFSS sweeps with `frequency_distribution="serial"` to use
+  available CPU cores when concurrency is enabled and `num_cores` is omitted.
+  Each sweep uses one CPU-only task, even when `num_tasks=1` is explicit.
+  Fixed core requests and the one-core default with concurrency off are unchanged.
+- Simulate an idle machine in offline solve tests so low core counts and
+  host load on Windows CI runners no longer cause resource wait timeouts.
+
 ## 1.8.7 - 2026-12-27
 
 - Open **仿真调度** with **Ctrl+4** in the Windows approver to view queued and

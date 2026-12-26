@@ -390,6 +390,15 @@ def resolve_solver_settings(
         if value is not None and (not isinstance(value, int) or value < 1):
             raise SpecError(f"{name} must be a positive integer")
 
+    # Serial frequencies constrain the number of tasks, not the number of
+    # shared-memory cores. Only admission knows the available core count.
+    if distribution == "serial" and requested_cores is None:
+        return {
+            "requested": {"num_cores": None, "num_tasks": requested_tasks, "num_gpus": None},
+            "effective": {"num_tasks": 1, "num_gpus": 0},
+            "warnings": [], "total_cores": None, "frequency_distribution": distribution,
+        }
+
     warnings: list[str] = []
     effective = {
         "num_cores": int(requested_cores or 1),

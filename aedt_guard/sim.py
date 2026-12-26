@@ -202,7 +202,11 @@ class CampaignRunner:
             self._fail(FAILED, f"resource admission failed: {exc}", submitted=False, reason_code=code)
             return FAILED
         try:
+            # The queued request stays immutable. Record the settings the
+            # adapter will actually submit, including its dynamically chosen cores.
+            settings = getattr(self.adapter, "solver_settings", None)
             return self._run_admitted({
+                **({"solver_settings": settings} if isinstance(settings, dict) and settings else {}),
                 "resource_allocation": {
                     "cores": lease.cores, "memory_gb": lease.memory_gb,
                     "parallel_enabled": lease.enabled, "ticket": lease.id,

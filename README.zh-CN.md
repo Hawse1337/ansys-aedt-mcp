@@ -2,7 +2,7 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
-**[下载 Windows 版 AEDT Builder Approver 1.8.7](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/AEDT.Builder.Approver.exe)** · [并行仿真](#并行仿真) · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.7)
+**[下载 Windows 版 AEDT Builder Approver 1.8.8](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/AEDT.Builder.Approver.exe)** · [并行仿真](#并行仿真) · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.8)
 
 按 Ctrl+F 搜索 Builder、申请原因或来源。双击待审批项进入审查，点击“展开”阅读完整说明。在审批历史中可按处理状态筛选。按 F1 查看全部快捷键。更新桌面端时，先退出旧版审批程序，再打开新版。AEDT 窗口可以保持打开。
 
@@ -73,6 +73,8 @@ py -3.12 -m venv .venv
 ## 并行仿真
 
 在审批软件按 **Ctrl+4** 打开「仿真调度」。初始为串行。根据许可和历史峰值填写并发上限、默认核数、CPU 阈值、系统预留内存和单任务内存，勾选「允许并发」并点击「应用设置」。勾选「暂停新任务」可以停止派单，已启动的求解继续运行。
+
+受控 HFSS 求解可设置 `frequency_distribution="serial"`，并在 `execution_policy` 和提交参数中都省略 `num_cores` 和 `num_gpus`。`num_tasks` 可以省略或设为 `1`。开启并发后，调度器按启动时的 CPU 余量分配核数。HFSS 仍用一个求解任务逐个计算频点，只使用 CPU。关闭并发时，此配置沿用单核默认值。需要固定核数时，填写 `num_cores`。
 
 AI 通过 `get_resource_status` 读取可用名额。每个任务使用独立的空闲托管窗口和工程副本。Aster 粗筛可用 `search screen ... --parallel-pids PID1 PID2`。多账户共享、异常处理和官方 MCP 安装见[调度说明](docs/RESOURCE_SCHEDULING.md)。
 

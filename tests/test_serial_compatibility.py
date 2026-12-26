@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
+import pytest
+
 from aedt_guard import SpecError, resolve_solver_settings
 from aedt_guard.sim import FAILED, CampaignRunner
 from aedt_guard.worker_adapter import GuardedAdapter
@@ -11,6 +13,8 @@ from aedt_target import AedtTarget
 from pyaedt_capabilities import CapabilityError, OfficialCapabilities
 
 
+# This suite emulates a four-core solve even on a small or busy CI runner.
+@pytest.mark.usefixtures("idle_test_machine")
 class SerialCompatibilityTests(unittest.TestCase):
     def setUp(self):
         self.app = SimpleNamespace(
@@ -40,7 +44,7 @@ class SerialCompatibilityTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.runner = CampaignRunner(
-            store=Mock(), adapter=self.adapter, spec=self.spec, run_id="run",
+            store=Mock(), adapter=self.adapter, spec=self.spec, run_id="run", timeout_s=1,
             artifact_dir=directory.name, evaluator=Mock(return_value={"feasible": True}),
         )
 
@@ -74,6 +78,24 @@ class SerialCompatibilityTests(unittest.TestCase):
         self.assertIn("E_SOLVE_NO_DATA", self.runner.stage_log[-1]["error"])
         self.assertNotIn("SOLVED", [entry["stage"] for entry in self.runner.stage_log])
         self.adapter.export_farfield.assert_not_called()
+
+    def test_auto_serial_uses_one_admission_for_both_setups(self):
+        from aedt_guard.resources import update_policy
+
+        update_policy({"enabled": True, "cores_per_job": 6})
+        self.spec["execution_policy"] = {"frequency_distribution": "serial", "max_total_cores": 5}
+        queued = resolve_solver_settings(self.spec, cpu_count=8)
+        self.adapter.solver_settings = queued
+        self.assertEqual(self.runner.run(), "COMPLETED", self.runner.stage_log)
+        self.assertIsNone(queued["total_cores"])
+        self.assertEqual(self.runner.stage_log[0]["resource_allocation"]["cores"], 5)
+        self.assertEqual(self.runner.stage_log[0]["solver_settings"]["total_cores"], 5)
+        calls = [c.kwargs for c in self.app.analyze_setup.call_args_list]
+        self.assertEqual([c["name"] for c in calls], ["S1", "S2"])
+        for c in calls:
+            self.assertEqual((c["cores"], c["tasks"], c["gpus"]), (5, 1, None))
+            self.assertEqual(c["allowed_distribution_types"], ["Variations"])
+            self.assertFalse(c["use_auto_settings"])
 
     def test_repeated_engine_error_is_new_even_if_text_matches_old_message(self):
         error = "HFSS Engine terminated unexpectedly"

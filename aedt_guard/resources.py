@@ -197,8 +197,13 @@ def _capacity(policy, room, *, cores=None, memory=None, core_cap=None):
 def _admission(job, policy, room, active, earlier_ready):
     # A waiting job can receive fewer cores than its original display estimate.
     # Read old ledgers conservatively as fixed-size requests.
+    cores = job.get("requested_cores", job["cores"])
+    # Evaluate this under the same lock as the live policy, including for
+    # queue previews and eligibility checks if concurrency changes mid-wait.
+    if cores is None and not policy["enabled"] and job.get("single_core_when_disabled"):
+        cores = 1
     count, grant, reason = _capacity(
-        policy, room, cores=job.get("requested_cores", job["cores"]),
+        policy, room, cores=cores,
         memory=job.get("requested_memory_gb", job["memory_gb"]), core_cap=job.get("core_cap"),
     )
     if count and any(_conflict(job, other) for other in active):
@@ -268,7 +273,7 @@ class Lease:
     """A unique ticket, updated under a cross-process transaction."""
 
     def __init__(self, label, *, pid=None, port=None, cores=None, memory_gb=None,
-                 key=None, timeout_s=300, core_cap=None):
+                 key=None, timeout_s=300, core_cap=None, single_core_when_disabled=False):
         if cores is not None and (type(cores) is not int or cores < 1):
             raise ValueError("cores must be a positive integer")
         if core_cap is not None and (type(core_cap) is not int or core_cap < 1):
@@ -289,6 +294,8 @@ class Lease:
         self.target = _target(pid, port)
         self.base = dict(label=str(label)[:120], key=key, **self.target,
                          owner=os.getpid(), birth=_birth(os.getpid()))
+        if single_core_when_disabled:
+            self.base["single_core_when_disabled"] = True
 
     def _try(self):
         sample = _sample()

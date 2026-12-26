@@ -134,11 +134,12 @@ class MultiFrequencyEvaluatorTests(unittest.TestCase):
 
 
 class BudgetAdapter:
-    def __init__(self, delay=0.0):
+    def __init__(self, delay):
         self.aborted = 0
         self.waited = 0
         self.wait_timeout = None
         self.delay = delay
+        self.elapsed = 0.0
 
     def preflight(self):
         return {"validation_passed": True}
@@ -149,8 +150,7 @@ class BudgetAdapter:
     def wait(self, timeout_s, poll_interval_s):
         self.waited += 1
         self.wait_timeout = timeout_s
-        if self.delay:
-            time.sleep(self.delay)
+        self.elapsed += self.delay
         return {"running": True, "timed_out": True, "poll_count": 3}
 
     def abort(self):
@@ -178,6 +178,12 @@ class BudgetTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def _run_with_clock(self, runner):
+        # Only the simulated wait advances the clock, regardless of how often it is read.
+        with mock.patch("aedt_guard.sim.time", wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: runner.adapter.elapsed
+            return runner.run()
+
     def test_budget_caps_the_wait_and_then_aborts(self):
         spec = mcp_server.new_spec(
             "lens", "lens", [24.0, 30.0], _metrics(),
@@ -189,7 +195,7 @@ class BudgetTests(unittest.TestCase):
         runner = CampaignRunner(store=store, adapter=adapter, spec=spec, run_id="r1",
                                 artifact_dir=self.root / "runs" / "r1" / "artifacts",
                                 timeout_s=900.0)
-        status = runner.run()
+        status = self._run_with_clock(runner)
         store.close()
         self.assertEqual(status, FAILED)
         # the wait must be capped by the budget (3 s), not by timeout_s (900 s)
@@ -203,12 +209,11 @@ class BudgetTests(unittest.TestCase):
         )
         with Store(self.root / "campaign.sqlite") as store:
             store.add_run("r1", "lens", 1, {})
-            adapter = BudgetAdapter()
+            adapter = BudgetAdapter(delay=4.0)
             runner = CampaignRunner(store=store, adapter=adapter, spec=spec, run_id="r1",
                                     artifact_dir=self.root / "runs" / "r1" / "artifacts")
-            with mock.patch("aedt_guard.sim.time", wraps=time) as clock:
-                clock.monotonic.side_effect = [10.0, 14.0]
-                self.assertEqual(runner.run(), FAILED)
+            self.assertEqual(self._run_with_clock(runner), FAILED)
+            self.assertEqual(adapter.waited, 1)
             self.assertEqual(adapter.aborted, 1)
             detail = store.get_run("r1")
             self.assertEqual(detail["status"], FAILED)

@@ -10,7 +10,7 @@
 
 This module lets MCP clients such as Codex and DeepSeek Harness control Ansys Electronics Desktop through PyAEDT. AEDT 2026 R1 is the default and live-tested target.
 
-**[AEDT Builder Approver 1.8.7 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.7/AEDT.Builder.Approver.exe)** · [Parallel simulation](#parallel-simulation) · [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.7)
+**[AEDT Builder Approver 1.8.8 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/AEDT.Builder.Approver.exe)** · [Parallel simulation](#parallel-simulation) · [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.8)
 
 In **优化运行**, search by the current Aster campaign state, including **等待审批** (waiting for approval) and **预检受阻** (project preflight blocked). Press **F5** after resuming a campaign. The earlier event retains its recorded status.
 
@@ -351,7 +351,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.7)
+## Enforcement boundary (v1.8.8)
 
 The registry includes guard launches and existing windows confirmed by their operator.
 `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
@@ -396,6 +396,8 @@ This guard pins [PyAEDT 1.12.0](https://github.com/ansys/pyaedt/releases/tag/v1.
 ## Parallel simulation
 
 Open **仿真调度** in the Windows approver with **Ctrl+4**. The initial policy admits one job at a time. Set memory headroom, estimated memory per job, CPU threshold, default cores and a concurrency cap within your license, then select **允许并发** and **应用设置**. **暂停新任务** stops admission without interrupting running work.
+
+For a guarded HFSS sweep, set `frequency_distribution="serial"` and omit `num_cores` and `num_gpus` in both `execution_policy` and the submission. Leave `num_tasks` unset or set it to `1`. With concurrency enabled, the scheduler assigns available CPU cores at startup. HFSS still solves one frequency at a time with one CPU-only task. With concurrency off, this configuration keeps its one-core default. Set `num_cores` to request a fixed count.
 
 Call `get_resource_status` to inspect the shared budget. Use one dedicated, empty managed desktop per worker and separate working copies. Aster supports `search screen ... --parallel-pids PID1 PID2`. See [resource scheduling](docs/RESOURCE_SCHEDULING.md) for policy scope, recovery and the separate official MCP installation.
 

@@ -204,6 +204,49 @@ def test_skip_ineligible_waiter_without_repeated_rss_checks(machine, monkeypatch
         task.release()
 
 
+@pytest.mark.parametrize("enabled,load,overrides,expected", [
+    (False, 0, {}, 1),
+    (True, 0, {}, 6),
+    (True, 60, {}, 2),
+    (True, 0, {"num_tasks": 1}, 6),
+    (True, 0, {"num_cores": 1}, 1),
+    (True, 60, {"num_cores": 4}, None),
+])
+def test_serial_core_admission(machine, enabled, load, overrides, expected):
+    from aedt_guard import resolve_solver_settings
+
+    parallel(enabled=enabled)
+    machine["cpu_percent"] = load
+    settings = resolve_solver_settings({}, frequency_distribution="serial", **overrides)
+    adapter = GuardedAdapter(pid=71, port=None, project_name="p", design_name="d",
+                             setup_name="s", cuts=[], worker_timeout=1, solver_settings=settings)
+    if expected is None:
+        with pytest.raises(r.ResourceBusy, match="CPU"):
+            adapter.reserve_resources({}, "r", 0)
+        assert not r.resource_status()["jobs"]
+        return
+    lease = adapter.reserve_resources({}, "r", 0)
+    try:
+        assert lease.cores == expected == r.resource_status()["reserved_cores"]
+        actual = adapter.solver_settings
+        assert actual["frequency_distribution"] == "serial"
+        assert actual["effective"] == dict(num_cores=expected, num_tasks=1, num_gpus=0)
+        assert actual["requested"]["num_cores"] == overrides.get("num_cores")
+    finally:
+        lease.release()
+
+
+def test_serial_waiter_rechecks_policy_when_admitted(machine):
+    parallel(paused=True)
+    job = r.Lease("auto serial", pid=71, single_core_when_disabled=True)
+    assert not job._try()
+    assert r.resource_status()["jobs"][0]["cores"] == 6
+    updated = r.update_policy({"enabled": False, "paused": False})
+    assert updated["jobs"][0]["cores"] == 1
+    assert job._try() and job.cores == 1
+    job.release()
+
+
 def test_guarded_solver_policy_and_resource_failure(machine, tmp_path):
     calls = []
     class Worker:
