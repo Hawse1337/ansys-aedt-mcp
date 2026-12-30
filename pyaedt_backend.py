@@ -1044,6 +1044,9 @@ class PyAedtBackend:
                 if type(cores) is not int or cores < 1:
                     raise BackendCommandError("num_cores must be a positive integer")
                 settings = {"cores": cores, "tasks": 1, "use_auto_settings": False}
+            if arguments.get("_resource_ticket"):
+                from aedt_guard.intervention import arm
+                arm(arguments["_resource_ticket"], self._desktop, project_name, design_name, setup_name)
             started = bool(app.analyze_setup(name=setup_name, blocking=blocking or native_blocking, **settings))
             return {
                 "target": _target_dict(target),

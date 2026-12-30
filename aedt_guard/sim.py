@@ -189,8 +189,8 @@ class CampaignRunner:
 
     # -------------------------------------------------------------------- run
     def run(self) -> str:
-        # The admission wait is outside the solve time budget. The scheduler
-        # never interrupts an accepted run, including its additional setups.
+        # Admission waits are outside the solve time budget. Each new setup
+        # rechecks memory pressure before it starts.
         acquire = getattr(type(self.adapter), "reserve_resources", None)
         if acquire is None:
             return self._run_admitted()
@@ -210,12 +210,15 @@ class CampaignRunner:
                 "resource_allocation": {
                     "cores": lease.cores, "memory_gb": lease.memory_gb,
                     "parallel_enabled": lease.enabled, "ticket": lease.id,
+                    "ledger_id": getattr(lease, "ledger_id", None),
                 }
             })
         finally:
             lease.release(uncertain=self.adapter.solve_in_flight)
 
     def _run_admitted(self, admission: dict | None = None) -> str:
+        from .resources import MemoryStop, ResourceBusy
+
         policy = self.spec.get("execution_policy") or {}
         budget_s = None
         if policy.get("max_run_minutes"):
@@ -238,6 +241,12 @@ class CampaignRunner:
 
         try:
             submitted = self.adapter.submit()
+        except ResourceBusy as exc:
+            self._fail(FAILED, exc, submitted=False, reason_code="RESOURCE_BUSY")
+            return FAILED
+        except MemoryStop as exc:
+            self._fail(FAILED, exc, submitted=True, reason_code="MEMORY_PROTECTION_STOP")
+            return FAILED
         except (WorkerTimeoutError, WorkerPendingError) as exc:
             self._fail(RECOVERY_REQUIRED, f"solve response pending: {exc}")
             return RECOVERY_REQUIRED
@@ -271,6 +280,9 @@ class CampaignRunner:
                     min(self.timeout_s, budget_s) if budget_s is not None else self.timeout_s,
                     self.poll_interval_s,
                 )
+            except MemoryStop as exc:
+                self._fail(FAILED, exc, submitted=True, reason_code="MEMORY_PROTECTION_STOP")
+                return FAILED
             except Exception as exc:  # noqa: BLE001
                 self._fail(RECOVERY_REQUIRED, f"wait failed: {exc}")
                 return RECOVERY_REQUIRED
@@ -319,6 +331,10 @@ class CampaignRunner:
                     extra_wait = self.adapter.wait_setup(
                         name, self.timeout_s, self.poll_interval_s
                     )
+                except (ResourceBusy, MemoryStop) as exc:
+                    self._fail(FAILED, exc, submitted=True, reason_code="MEMORY_PROTECTION_STOP"
+                               if isinstance(exc, MemoryStop) else "ADDITIONAL_SETUP_HELD")
+                    return FAILED
                 except Exception as exc:  # noqa: BLE001
                     self._fail(RECOVERY_REQUIRED,
                                f"extra setup {name!r} failed: {exc}")
@@ -349,13 +365,33 @@ class CampaignRunner:
             return status
         # Keep the pre-crash stage history instead of overwriting it, so the
         # final run log shows SOLVING/SOLVED once and the resumed stages after.
+        from .resources import was_interrupted
+
         try:
-            detail = self.store.get_run(self.run_id) or {}
+            detail = self.store.get_run(self.run_id)
+            if not detail:
+                raise ValueError("missing run record")
             prior = json.loads(detail.get("notes") or "[]")
-        except Exception:  # noqa: BLE001
-            prior = []
-        if isinstance(prior, list) and prior:
+            if not isinstance(prior, list) or any(not isinstance(row, dict) for row in prior):
+                raise ValueError("invalid stage history")
             self.stage_log = prior
+            interrupted = False
+            for entry in prior:
+                allocation = entry.get("resource_allocation") or {}
+                ticket = allocation.get("ticket")
+                if allocation.get("ledger_id") and not ticket:
+                    raise ValueError("missing resource ticket")
+                if ticket and was_interrupted(ticket, allocation.get("ledger_id")):
+                    interrupted = True
+                    break
+        except Exception as exc:  # Evidence and the original ledger must be readable.
+            self._fail(RECOVERY_REQUIRED, f"Cannot verify interruption history: {exc}",
+                       reason_code="INTERRUPTION_UNCONFIRMED")
+            return RECOVERY_REQUIRED
+        if interrupted:
+            self._fail(FAILED, "MEMORY_PROTECTION_STOP: 本轮已请求停算，禁止恢复验收",
+                       reason_code="MEMORY_PROTECTION_STOP", submitted=True)
+            return FAILED
         return self._finish(resumed_from=status)
 
     def _finish(

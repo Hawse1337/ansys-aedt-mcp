@@ -2,7 +2,7 @@
 
 该模块通过 PyAEDT 让 Codex 等 MCP 客户端控制 Ansys Electronics Desktop。默认并经过实机验收的目标版本是 AEDT 2026 R1。
 
-**[下载 Windows 版 AEDT Builder Approver 1.8.8](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/AEDT.Builder.Approver.exe)** · [并行仿真](#并行仿真) · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.8)
+**[下载 Windows 版 AEDT Builder Approver 1.8.9](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.9/AEDT.Builder.Approver.exe)** · [并行仿真](#并行仿真) · [版本说明与校验值](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.9)
 
 按 Ctrl+F 搜索 Builder、申请原因或来源。双击待审批项进入审查，点击“展开”阅读完整说明。在审批历史中可按处理状态筛选。按 F1 查看全部快捷键。更新桌面端时，先退出旧版审批程序，再打开新版。AEDT 窗口可以保持打开。
 
@@ -76,7 +76,11 @@ py -3.12 -m venv .venv
 
 受控 HFSS 求解可设置 `frequency_distribution="serial"`，并在 `execution_policy` 和提交参数中都省略 `num_cores` 和 `num_gpus`。`num_tasks` 可以省略或设为 `1`。开启并发后，调度器按启动时的 CPU 余量分配核数。HFSS 仍用一个求解任务逐个计算频点，只使用 CPU。关闭并发时，此配置沿用单核默认值。需要固定核数时，填写 `num_cores`。
 
-AI 通过 `get_resource_status` 读取可用名额。每个任务使用独立的空闲托管窗口和工程副本。Aster 粗筛可用 `search screen ... --parallel-pids PID1 PID2`。多账户共享、异常处理和官方 MCP 安装见[调度说明](docs/RESOURCE_SCHEDULING.md)。
+AI 通过 `get_resource_status` 查看可用名额、当前内存压力和五秒后的预计余量。Windows 下取可用物理内存和系统剩余提交额度中的较小值，无法读取提交额度时用可用物理内存。余量偏低时限制派单，预计余量触及保留量时暂停派单。AI 还可调用 `protect_resources(reason)` 临时暂停派单 30 至 600 秒，默认 120 秒。点击「仅解除 AI 暂停」可提前解除该次暂停，内存保护和人工暂停仍然有效。
+
+危险线取物理内存的 4% 和 16 GiB 中的较小值。只有实测余量不高于危险线，且 `eligible_stop` 指向预期任务时，AI 才能将当前票据作为 `stop_ticket` 传给 `protect_resources`，申请安全停算。目标仅限同一 Windows 用户、同一登录会话中最新符合条件的求解，且必须在由常规 MCP 启动的专用无界面实例上运行。后台监测不会自行停算。返回 `requested` 后仍需核实求解是否结束。AEDT 2023 R1 等版本若无法核验原生求解状态或不支持安全停算，只能限制新任务。
+
+每个任务使用独立的空闲托管窗口和工程副本。Aster 粗筛可用 `search screen ... --parallel-pids PID1 PID2`。具体阈值、版本限制和多用户配置见[调度说明](docs/RESOURCE_SCHEDULING.md)。
 
 ## MCP 配置
 
@@ -124,7 +128,7 @@ AI 通过 `get_resource_status` 读取可用名额。每个任务使用独立的
 
 ## Maxwell 专用工具
 
-新增 15 个 `maxwell_*` 工具，总工具数为 45。覆盖线圈端子、绕组、端子关联、电流激励、旋转/平移运动带、力/转矩、涡流、求解设置、局部网格、设置读回、状态、数值结果及场图。每个工具要求明确 `project_name`、`design_name` 和 `pid`/`port`。
+常规 MCP 服务注册了 76 个工具，其中 15 个 `maxwell_*` 工具覆盖线圈端子、绕组、端子关联、电流激励、旋转/平移运动带、力/转矩、涡流、求解设置、局部网格、设置读回、状态、数值结果及场图。每个工具要求明确 `project_name`、`design_name` 和 `pid`/`port`。
 
 详见 [Maxwell 工具、参数、示例及验证边界](MAXWELL_TOOLS.md) 和 [离线及实机验证记录](MAXWELL_VALIDATION.md)。更新后重启 MCP 服务并刷新客户端工具清单，已有 AEDT 窗口可以保持打开。运动工具分配已有 band，不自动创建或验证包围几何；真实电机瞬态、网格/时间步收敛及工程结论仍需专门验证。
 

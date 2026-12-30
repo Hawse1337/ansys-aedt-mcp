@@ -183,6 +183,7 @@ def record_launch(
     version: str | None = None,
     non_graphical: bool | None = None,
     source: str = "guard",
+    dedicated: bool = False,
 ) -> dict[str, Any]:
     """Record a guard-launched AEDT session. Fails closed by omitting identity."""
     identity = _process_identity(int(pid))
@@ -195,6 +196,7 @@ def record_launch(
         "version": version,
         "non_graphical": bool(non_graphical) if non_graphical is not None else None,
         "source": str(source),
+        "dedicated": dedicated is True and non_graphical is True,
         "verified": False,
         "recorded_utc": _now(),
         "recorded_monotonic": time.monotonic(),

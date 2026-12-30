@@ -1215,6 +1215,9 @@ class OfficialCapabilities:
             # Interactive solve. PyAEDT's analyze() calls save_project()
             # unconditionally (analysis.py), so calling analyze_setup() directly is
             # the only way to submit without saving first.
+            if arguments.get("_resource_ticket"):
+                from aedt_guard.intervention import arm
+                arm(arguments["_resource_ticket"], desktop, project_name, design_name, setup_name)
             started = bool(
                 app.analyze_setup(
                     name=setup_name,

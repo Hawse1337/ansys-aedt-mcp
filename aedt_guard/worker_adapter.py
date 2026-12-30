@@ -57,6 +57,7 @@ class GuardedAdapter:
         self.client = client
         self.solve_in_flight = False
         self.allocated = False
+        self.lease = None
 
     def reserve_resources(self, spec, run_id, timeout_s):
         """Admit before preflight, for both daemon and in-process execution."""
@@ -73,6 +74,7 @@ class GuardedAdapter:
             memory_gb=policy.get("estimated_memory_gb"),
             timeout_s=min(300, max(0, timeout_s)),
         ).acquire()
+        self.lease = ticket
         self.allocated = ticket.enabled
         if requested is None and (ticket.enabled or serial_auto):
             effective = {**self.solver_settings.get("effective", {}), "num_cores": ticket.cores, "num_tasks": 1}
@@ -105,6 +107,12 @@ class GuardedAdapter:
                 self.solve_in_flight = False
             append_state_audit({**base, "allowed": False,
                                 "detail": "%s: %s" % (type(exc).__name__, exc)})
+            if (command == "analyze_design" and isinstance(exc, WorkerRemoteError)
+                    and exc.message.startswith("RESOURCE_BUSY:")):
+                from .resources import ResourceBusy
+
+                self.solve_in_flight = False
+                raise ResourceBusy(exc.message) from exc
             raise
         if not isinstance(result, dict):
             append_state_audit({**base, "allowed": False, "detail": "non-object result"})
@@ -124,6 +132,13 @@ class GuardedAdapter:
 
     def submit(self) -> dict[str, Any]:
         return self.analyze_setup(self.setup_name)
+
+    def _solver_idle(self):
+        from .resources import MemoryStop
+
+        self.solve_in_flight = False
+        if self.lease and self.lease.finish_solve():
+            raise MemoryStop("MEMORY_PROTECTION_STOP: 已请求安全停算，本轮结果不参与验收")
 
     def wait(self, timeout_s: float, poll_interval_s: float) -> dict[str, Any]:
         started = time.monotonic()
@@ -150,7 +165,7 @@ class GuardedAdapter:
                 # up; do not treat that as completion until either the solver was
                 # observed running, or the settle window has elapsed.
                 if saw_running or (time.monotonic() - started) >= settle_s:
-                    self.solve_in_flight = False
+                    self._solver_idle()
                     return {"running": False, "poll_count": polls, "last": status,
                             "saw_running": saw_running}
             if time.monotonic() - started >= timeout_s:
@@ -215,11 +230,14 @@ class GuardedAdapter:
         distribution = self.solver_settings.get("frequency_distribution")
         if distribution not in (None, "serial"):
             raise ValueError("unsupported frequency_distribution in guarded solver settings")
+        ticket = (self.lease.begin_solve(self.project_name, self.design_name, setup_name)
+                  if self.lease else None)
         self.solve_in_flight = True
         result = self._call(
             "analyze_design",
             {
                 **({"use_auto_settings": False} if self.allocated else {}),
+                **({"_resource_ticket": ticket} if ticket else {}),
                 "project_name": self.project_name,
                 "design_name": self.design_name,
                 "setup_name": setup_name,
@@ -234,7 +252,8 @@ class GuardedAdapter:
             },
         )
 
-        self.solve_in_flight = result.get("native_blocking") is not True and result.get("started") is not False
+        if result.get("native_blocking") is True or result.get("started") is False:
+            self._solver_idle()
         return result
 
     def wait_setup(self, setup_name: str, timeout_s: float,
@@ -256,7 +275,7 @@ class GuardedAdapter:
             if running:
                 saw_running = True
             if not running and (saw_running or (time.monotonic() - started) >= settle_s):
-                self.solve_in_flight = False
+                self._solver_idle()
                 return {"running": False, "poll_count": polls, "last": status,
                         "saw_running": saw_running}
             if time.monotonic() - started >= timeout_s:

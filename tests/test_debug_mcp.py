@@ -60,7 +60,9 @@ def test_debug_catalog_and_target_isolation(debug_endpoint, tmp_path, monkeypatc
     assert len(commands) == 1
 
 
-def test_disabling_admission_keeps_an_accepted_analysis_running(debug_endpoint, monkeypatch):
+def test_disabling_admission_keeps_an_accepted_analysis_running(debug_endpoint, monkeypatch, idle_test_machine):
+    # This tests the debug switch after admission. A busy host must not
+    # prevent the simulated worker from ever reaching its synchronization point.
     aedt_debug_mode.set_debug_mode(True)
 
     async def exercise():

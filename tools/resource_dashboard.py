@@ -6,6 +6,7 @@ import time
 import tkinter as tk
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from math import ceil
 from tkinter import font as tkfont, ttk
 
 from approver_theme import ACCENT, BG, CARD, FONT, LINE, MUTED, SOFT, TEXT
@@ -22,12 +23,24 @@ STATES = {"running": "运行中", "waiting": "等待中", "uncertain": "待核�
 BLUE = "#067987"
 WARN = "#98550a"
 ERROR = "#ae324b"
+PRESSURE_LEVELS = {
+    "normal": ("正常", ACCENT),
+    "watch": ("预警", WARN),
+    "critical": ("紧急", ERROR),
+    "recovering": ("恢复观察", WARN),
+}
 
 
 def _request(changes):
     from aedt_guard.resources import resource_status, update_policy
 
     return resource_status() if changes is None else update_policy(changes)
+
+
+def _clear_ai_hold(hold_id):
+    from aedt_guard.resources import clear_ai_hold
+
+    return clear_ai_hold(hold_id)
 
 
 def _number(key, value):
@@ -90,6 +103,8 @@ class ResourcePane(ttk.Frame):
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="approver-resources")
         self._future = self._timer = None
         self._active = self._saving = self._ready = False
+        self._clearing_hold = False
+        self._hold_id = None
         self._baseline = {}
         self._validation = ""
         self._compact = None
@@ -103,8 +118,9 @@ class ResourcePane(ttk.Frame):
         self.body = tk.Frame(self.canvas, bg=BG)
         self.window = self.canvas.create_window(0, 0, anchor="nw", window=self.body)
         self.body.columnconfigure(0, weight=1)
-        self.body.rowconfigure(2, weight=1)
+        self.body.rowconfigure(3, weight=1)
         self._metrics()
+        self._protection()
         self._settings()
         self._queue()
         self._buttons()
@@ -124,8 +140,9 @@ class ResourcePane(ttk.Frame):
             for value in self.values:
                 value.configure(font=(FONT, 15 if compact else 20, "bold"))
             self.counts.configure(font=(FONT, 9 if compact else 10, "bold"))
-        for label in (self.message, self.note):
+        for label in (self.message, self.note, self.pressure, self.forecast, self.candidate, self.events):
             label.configure(wraplength=width - 48)
+        self.hold_text.configure(wraplength=max(150, width - self.release.winfo_reqwidth() - 56))
         size = max(height, self.body.winfo_reqheight())
         self.canvas.itemconfigure(self.window, width=width, height=0 if size > height else height)
         self.canvas.configure(scrollregion=(0, 0, width, size))
@@ -168,9 +185,85 @@ class ResourcePane(ttk.Frame):
                 self.counts.grid(row=2, column=0, columnspan=2, sticky="w")
                 card.rowconfigure(2, weight=1)
 
+    def _protection(self):
+        self.protection = ttk.Frame(self.body, style="Card.TFrame", padding=(15, 10))
+        self.protection.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        self.protection.grid_remove()
+        self.protection.columnconfigure(0, weight=1)
+        self.pressure = _label(self.protection, size=10, weight="bold")
+        self.forecast = _label(self.protection, color=MUTED, size=9)
+        self.candidate = _label(self.protection, color=WARN, size=9)
+        for i, label in enumerate((self.pressure, self.forecast, self.candidate)):
+            label.grid(row=i, column=0, columnspan=2, sticky="ew", pady=2)
+        self.hold_text = _label(self.protection, color=WARN, size=10, weight="bold")
+        self.hold_text.grid(row=3, column=0, sticky="ew", pady=4)
+        self.release = ttk.Button(self.protection, text="仅解除 AI 暂停", style="Ghost.TButton",
+                                  command=self._release_hold)
+        self.release.grid(row=3, column=1, sticky="e", padx=(8, 0))
+
+        self.history = ttk.Frame(self.body, style="Card.TFrame", padding=(15, 10))
+        self.history.grid(row=4, column=0, sticky="ew", pady=(12, 0))
+        self.history.grid_remove()
+        _label(self.history, "最近事件", TEXT, 10, "bold").pack(fill="x")
+        self.events = _label(self.history, color=MUTED, size=9)
+        self.events.pack(fill="x", pady=(4, 0))
+
+    def _show_protection(self, status):
+        memory = status.get("memory_pressure")
+        hold = status.get("ai_hold")
+        candidate = status.get("eligible_stop")
+        self._hold_id = hold.get("id") if hold else None
+        if memory:
+            level, color = PRESSURE_LEVELS.get(memory["level"], ("未知", WARN))
+            title = [f"内存保护  ·  {level}"]
+            if memory["blocked"]:
+                title.append("暂停接收新任务")
+            seconds = ceil(memory["stable_seconds_remaining"])
+            if seconds > 0:
+                title.append(f"仍需稳定 {seconds} 秒")
+            if memory["reason"]:
+                title.append(memory["reason"])
+            self.pressure.configure(text="  ·  ".join(title), fg=color)
+            commit = memory.get("commit_available_gb")
+            margin = f"{commit:.1f} GiB" if commit is not None else "未知"
+            critical = memory.get("critical_gb")
+            self.forecast.configure(text=(
+                f'有效可用 {memory["effective_available_gb"]:.1f} GiB  ·  '
+                f'下降 {memory["drop_gb_s"]:.2f} GiB/s  ·  '
+                f'预计 5 秒后可用 {memory["projected_available_gb"]:.1f} GiB  ·  '
+                f'保留 {memory["reserve_gb"]:g} GiB  ·  提交余量 {margin}')
+                + (f'  ·  危险线 {critical:.1f} GiB' if critical is not None else ""))
+        if candidate:
+            label = candidate.get("label") or candidate["ticket"]
+            self.candidate.configure(text=f"可请求安全停算  ·  {label}（需 AI 明确发起，尚未执行）")
+        elif status.get("stop_reason"):
+            self.candidate.configure(text=status["stop_reason"])
+        if hold:
+            seconds = max(0, ceil(hold["remaining_s"]))
+            self.hold_text.configure(text=f'AI 临时暂停  ·  剩余 {seconds} 秒  ·  {hold["reason"]}')
+        for widget, visible in ((self.pressure, memory), (self.forecast, memory),
+                                (self.candidate, candidate or status.get("stop_reason")), (self.hold_text, hold),
+                                (self.release, hold), (self.protection, memory or hold or candidate)):
+            if visible:
+                widget.grid()
+            else:
+                widget.grid_remove()
+
+        events = status.get("events")
+        if events:
+            lines = []
+            for event in reversed(events[-3:]):
+                stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(event["at"]))
+                lines.append(f'{stamp}    {event["message"] or event["action"]}')
+            self.events.configure(text="\n".join(lines))
+            self.history.grid()
+        else:
+            self.events.configure(text="")
+            self.history.grid_remove()
+
     def _settings(self):
         settings = ttk.Frame(self.body, style="Card.TFrame", padding=(15, 12))
-        settings.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        settings.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         settings.bind("<Configure>", self._layout)
         top = ttk.Frame(settings)
         top.pack(fill="x")
@@ -205,7 +298,7 @@ class ResourcePane(ttk.Frame):
 
     def _queue(self):
         card = ttk.Frame(self.body, style="Card.TFrame", padding=(15, 12))
-        card.grid(row=2, column=0, sticky="nsew")
+        card.grid(row=3, column=0, sticky="nsew")
         card.columnconfigure(0, weight=1)
         card.rowconfigure(1, weight=1)
         _label(card, "仿真队列", TEXT, 12, "bold").grid(row=0, column=0, sticky="w", pady=(0, 10))
@@ -245,7 +338,7 @@ class ResourcePane(ttk.Frame):
         if not job:
             job = next((row for row in self._rows.values() if row.get("wait_reason")), None)
         if job:
-            reason = job.get("wait_reason") or ("无法确认结束，保留配额" if job["state"] == "uncertain"
+            reason = job.get("wait_reason") or job.get("stop_unavailable") or ("无法确认结束，保留配额" if job["state"] == "uncertain"
                                                 else "已预留资源")
             self.queue_hint.configure(text=f'{job["label"] or job["id"]}  ·  {reason}',
                                       fg=ACCENT if job["state"] == "running" else WARN)
@@ -281,11 +374,12 @@ class ResourcePane(ttk.Frame):
         if edited and self._ready:
             self._validation = ""
         dirty = any(self.inputs[k].get() != v for k, v in self._baseline.items())
-        editable = self._ready and not self._saving
+        editable = self._ready and not (self._saving or self._clearing_hold)
         for control in self.controls:
             control.state(["!disabled" if editable else "disabled"])
         for button in (self.apply, self.reset):
             button.state(["!disabled" if editable and dirty else "disabled"])
+        self.release.state(["!disabled" if editable and self._hold_id else "disabled"])
         if editable:
             if dirty and self._validation:
                 self.message.configure(text=self._validation, fg=ERROR)
@@ -296,6 +390,11 @@ class ResourcePane(ttk.Frame):
     def _reset(self):
         for key, value in self._baseline.items():
             self.inputs[key].set(value)
+
+    def _release_hold(self):
+        if self._ready and not (self._saving or self._clearing_hold) and self._hold_id:
+            self.message.configure(text="正在解除本次 AI 临时暂停…", fg=BLUE)
+            self._submit(None, hold_id=self._hold_id)
 
     def _apply(self):
         changes = {}
@@ -320,12 +419,22 @@ class ResourcePane(ttk.Frame):
         self.values[0].configure(text=f"{cpu:.1f} %", fg=WARN if cpu >= policy["cpu_limit_percent"] else ACCENT)
         self.details[0].configure(text=f'{status["physical_cores"]} 物理核  ·  {status["logical_cores"]} 线程')
         self.trends[0].sample(cpu / 100)
-        self.values[1].configure(text=f"{available:.1f} GiB",
-                                 fg=WARN if available <= policy["reserve_memory_gb"] else BLUE)
+        memory = status.get("memory_pressure") or {}
+        color = WARN if available <= policy["reserve_memory_gb"] else BLUE
+        if memory.get("level") in ("watch", "recovering", "critical"):
+            color = PRESSURE_LEVELS[memory["level"]][1]
+        self.values[1].configure(text=f"{available:.1f} GiB", fg=color)
         self.details[1].configure(text=f"总内存 {total:.1f} GiB")
         self.trends[1].sample(available / total)
-        paused = policy["paused"]
-        mode = "已暂停" if paused else "并发" if policy["enabled"] else "串行"
+        paused = policy["paused"] or memory.get("blocked") or bool(status.get("ai_hold"))
+        if policy["paused"]:
+            mode = "已暂停"
+        elif memory.get("blocked"):
+            mode = "保护中"
+        elif status.get("ai_hold"):
+            mode = "AI 暂停"
+        else:
+            mode = "并发" if policy["enabled"] else "串行"
         self.mode.configure(text=mode, fg=WARN if paused else ACCENT, bg="#fff1d6" if paused else SOFT)
         self.values[2].configure(text=f'{status["available_slots"]} 项')
         uncertain = sum(job["state"] == "uncertain" for job in status["jobs"])
@@ -335,8 +444,9 @@ class ResourcePane(ttk.Frame):
         self.reserved.configure(text=f'已预留 {status["reserved_cores"]} 核  ·  '
                                      f'预估内存 {status["reserved_memory_gb"]:g} GiB')
         self._jobs(status["jobs"])
+        self._show_protection(status)
 
-        # Refresh untouched fields, preserving unsaved edits across polls and tab switches.
+        # Only applying policy should replace drafts. Releasing an AI hold is independent.
         self._ready = False
         for key, var in self.inputs.items():
             value = policy[key]
@@ -360,7 +470,10 @@ class ResourcePane(ttk.Frame):
             trend.sample(None)
         self.reserved.configure(text="")
         self._jobs([], "队列状态不可用")
+        self._show_protection({})
         action = "无法确认设置是否生效" if self._saving else "无法读取资源状态"
+        if self._clearing_hold:
+            action = "无法确认 AI 临时暂停是否解除"
         self.message.configure(text=f"{action}。{error}", fg=ERROR)
 
     def set_active(self, active):
@@ -375,17 +488,21 @@ class ResourcePane(ttk.Frame):
         if self._active and self._future is None:
             self._submit(None)
 
-    def _submit(self, changes):
+    def _submit(self, changes, *, hold_id=None):
         # A write may supersede a pending sample. A single worker serializes both.
         if self._timer:
             self.after_cancel(self._timer)
             self._timer = None
         if self._future is not None:
             self.after_cancel(self._poll)
+        self._clearing_hold = hold_id is not None
         self._saving = changes is not None
-        if self._saving:
+        if self._saving or self._clearing_hold:
             self._buttons()
-        self._future = self._pool.submit(_request, changes)
+        if self._clearing_hold:
+            self._future = self._pool.submit(_clear_ai_hold, hold_id)
+        else:
+            self._future = self._pool.submit(_request, changes)
         self._start = time.monotonic()
         self._timed_out = False
         self._poll = self.after(75, self._collect)
@@ -406,7 +523,7 @@ class ResourcePane(ttk.Frame):
                 self._validation = str(exc)
             else:
                 self._unavailable(str(exc) or type(exc).__name__)
-        self._saving = False
+        self._saving = self._clearing_hold = False
         self._future = None
         self._buttons()
         self.update_heading()

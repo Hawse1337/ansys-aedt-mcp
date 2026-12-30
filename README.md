@@ -10,7 +10,7 @@
 
 This module lets MCP clients such as Codex and DeepSeek Harness control Ansys Electronics Desktop through PyAEDT. AEDT 2026 R1 is the default and live-tested target.
 
-**[AEDT Builder Approver 1.8.8 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/AEDT.Builder.Approver.exe)** · [Parallel simulation](#parallel-simulation) · [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.8)
+**[AEDT Builder Approver 1.8.9 for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.9/AEDT.Builder.Approver.exe)** · [Parallel simulation](#parallel-simulation) · [Preview and shortcuts](docs/BUILDERS.md#windows-gui-recommended) · [Release and checksums](https://github.com/Hawse1337/ansys-aedt-mcp/releases/tag/v1.8.9)
 
 In **优化运行**, search by the current Aster campaign state, including **等待审批** (waiting for approval) and **预检受阻** (project preflight blocked). Press **F5** after resuming a campaign. The earlier event retains its recorded status.
 
@@ -351,7 +351,7 @@ This is zero-approval and does not require editing a builder.
   `managed: true`, `run_python_code` refused.
 - Download the guard and Windows desktop approver from the [project releases](https://github.com/Hawse1337/ansys-aedt-mcp/releases).
 
-## Enforcement boundary (v1.8.8)
+## Enforcement boundary (v1.8.9)
 
 The registry includes guard launches and existing windows confirmed by their operator.
 `guard_status` lists every live `ansysedt.exe` as managed or unmanaged, and every
@@ -397,9 +397,13 @@ This guard pins [PyAEDT 1.12.0](https://github.com/ansys/pyaedt/releases/tag/v1.
 
 Open **仿真调度** in the Windows approver with **Ctrl+4**. The initial policy admits one job at a time. Set memory headroom, estimated memory per job, CPU threshold, default cores and a concurrency cap within your license, then select **允许并发** and **应用设置**. **暂停新任务** stops admission without interrupting running work.
 
+Use `get_resource_status` to check available slots, current memory pressure and the five-second forecast. On Windows the scheduler uses the lower of available physical memory and remaining system commit when both are available. It limits new starts as memory runs low and pauses them if the forecast reaches the reserve. An AI client can also call `protect_resources(reason)` to hold new work for 30–600 seconds (default 120). Select **仅解除 AI 暂停** to clear just that hold.
+
+A clean stop requires measured headroom at or below the lower of 4% of physical RAM and 16 GiB. If `eligible_stop` identifies the intended solve, the client can pass its current `ticket` as `stop_ticket` to `protect_resources`. Only the latest eligible solve on a dedicated, headless MCP desktop in the same Windows user session qualifies. The monitor never stops a solve automatically. Check solver status after a `requested` response. On AEDT 2023 R1, if native solver activity or clean stop support cannot be verified, protection is limited to controlling new starts.
+
 For a guarded HFSS sweep, set `frequency_distribution="serial"` and omit `num_cores` and `num_gpus` in both `execution_policy` and the submission. Leave `num_tasks` unset or set it to `1`. With concurrency enabled, the scheduler assigns available CPU cores at startup. HFSS still solves one frequency at a time with one CPU-only task. With concurrency off, this configuration keeps its one-core default. Set `num_cores` to request a fixed count.
 
-Call `get_resource_status` to inspect the shared budget. Use one dedicated, empty managed desktop per worker and separate working copies. Aster supports `search screen ... --parallel-pids PID1 PID2`. See [resource scheduling](docs/RESOURCE_SCHEDULING.md) for policy scope, recovery and the separate official MCP installation.
+Use one dedicated, empty managed desktop per worker and separate working copies. Aster supports `search screen ... --parallel-pids PID1 PID2`. See [resource scheduling](docs/RESOURCE_SCHEDULING.md) for policy scope, recovery and the separate official MCP installation.
 
 ## MCP Configuration
 
@@ -450,7 +454,7 @@ Local extensions retained from this MCP:
 
 ## Dedicated Maxwell tools
 
-The server adds 15 `maxwell_*` tools; the full surface is 67 tools. They cover coil terminals, windings and links, current excitations, rotational/translational motion bands, force/torque, eddy effects, setup creation, local mesh operations, design readback, activity, numerical results and field plots. Each requires explicit `project_name`, `design_name` and one `pid`/`port`.
+The standard MCP server registers 76 tools. The 15 `maxwell_*` tools cover coil terminals, windings and links, current excitations, rotational/translational motion bands, force/torque, eddy effects, setup creation, local mesh operations, design readback, activity, numerical results and field plots. Each requires explicit `project_name`, `design_name` and one `pid`/`port`.
 
 See [Maxwell tools, parameters, examples and verification limits](MAXWELL_TOOLS.md) and the [offline/live verification record](MAXWELL_VALIDATION.md). Restart the MCP server and refresh the client's tool list after updating; the existing AEDT window can remain open. Motion tools assign an existing band and do not construct or validate enclosing geometry. Motor transient behavior, mesh/time-step convergence and engineering conclusions require separate validation.
 

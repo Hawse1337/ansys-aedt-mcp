@@ -1,7 +1,7 @@
 """Machine-load admission for cooperating guard processes sharing a state directory.
 
-An allocation is a reservation, not an OS memory quota. No reconfiguration,
-timeout or load spike terminates another process or changes an active solve.
+Allocations reserve capacity. Only an explicit, freshly authorized emergency
+request can ask a dedicated session for a clean stop. No process is killed.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ import psutil
 
 from guard_file_lock import file_lock
 from . import managed
+from .memory_pressure import commit_headroom, current_hold, event, observe
 
 _GIB = 1024 ** 3
 _RANGES = {
@@ -34,20 +36,31 @@ class ResourceBusy(RuntimeError):
     """No admission. No worker was submitted."""
 
 
+class MemoryStop(RuntimeError):
+    """Do not accept or retry a solve interrupted by a memory stop request."""
+
+
 def resource_directory() -> Path:
     custom = os.environ.get("AEDT_RESOURCE_DIR")
     return Path(custom).expanduser() if custom else managed.state_dir() / "resources"
 
 
+def _memory_sample():
+    """Read only non-blocking memory counters for the final authorization gate."""
+    vm = psutil.virtual_memory()
+    if not 0 <= vm.available <= vm.total or not vm.total:
+        raise RuntimeError("资源采样失败，暂停新任务")
+    return dict(total_memory_gb=vm.total / _GIB, available_memory_gb=vm.available / _GIB,
+                commit_available_gb=commit_headroom())
+
+
 def _sample():
     logical = psutil.cpu_count() or os.cpu_count() or 1
     physical = psutil.cpu_count(logical=False) or logical
-    vm = psutil.virtual_memory()
     cpu = psutil.cpu_percent(interval=0.12)
-    if not 0 <= cpu <= 100 or not 0 <= vm.available <= vm.total or not vm.total:
+    if not 0 <= cpu <= 100:
         raise RuntimeError("资源采样失败，暂停新任务")
-    return dict(physical_cores=physical, logical_cores=logical, cpu_percent=cpu,
-                total_memory_gb=vm.total / _GIB, available_memory_gb=vm.available / _GIB)
+    return dict(physical_cores=physical, logical_cores=logical, cpu_percent=cpu, **_memory_sample())
 
 
 def _defaults(sample):
@@ -105,6 +118,17 @@ def _prune(jobs):
                 job["state"] = "uncertain"
 
 
+def retire_claim(data, token):
+    if data.get("claim", {}).get("id") != token:
+        return
+    del data["claim"]
+    for key, job in list(data["jobs"].items()):
+        if job.get("dispatching") == token:
+            del job["dispatching"]
+            if job.pop("retiring", None) == "idle":
+                del data["jobs"][key]
+
+
 @contextmanager
 def _transaction(root):
     # No worker calls, CPU sampling or sleep while holding the process lock.
@@ -116,9 +140,12 @@ def _transaction(root):
             raise RuntimeError("资源调度状态不可识别，请检查配置")
         _validate(data["policy"])
         _prune(data["jobs"])
+        if "claim" in data and time.time() - data["claim"]["at"] > 30:
+            retire_claim(data, data["claim"]["id"])
+            event(data, "expired", "停算请求超过有效期，请核实任务状态")
         yield data
         encoded = json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
-        if old != encoded and (old is not None or data["policy"] or data["jobs"]):
+        if old != encoded:
             with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
                 tmp = Path(f.name)
                 try:
@@ -151,7 +178,7 @@ def _conflict(job, other):
     return any(job.get(k) and job[k] == other.get(k) for k in ("pid", "port", "key"))
 
 
-def _headroom(sample, policy, active):
+def _headroom(sample, policy, active, pressure, hold):
     """Measure each running process once per transaction, independent of queue length."""
     maximum = policy["max_parallel"] if policy["enabled"] else 1
     physical = sample["physical_cores"]
@@ -170,20 +197,32 @@ def _headroom(sample, policy, active):
     # Reserve their full growth, discounting only the observed RSS increase of the target desktop.
     growth = sum(max(0, j["memory_gb"] - max(0, _rss(j["pid"]) - j.get("base_rss", 0)))
                  for j in active)
+    # The forecast can include growth by existing jobs. Charge the larger
+    # of pending growth and measured depletion rather than adding them twice.
     free_ram = min(sample["total_memory_gb"] - reserved,
-                   sample["available_memory_gb"] - growth) - policy["reserve_memory_gb"]
-    return maximum - len(active), free_cpu, free_ram
+                   pressure["effective_available_gb"] - growth,
+                   pressure["projected_available_gb"]) - pressure["reserve_gb"]
+    gate = pressure["reason"] if pressure["blocked"] else ""
+    if hold and not gate:
+        gate = "AI 临时暂停派单：" + hold["reason"]
+    cautious = pressure["level"] == "watch"
+    slots = maximum - len(active)
+    return min(slots, 1) if cautious else slots, free_cpu, free_ram, gate, cautious
 
 
 def _capacity(policy, room, *, cores=None, memory=None, core_cap=None):
-    free_slots, free_cpu, free_ram = room
+    free_slots, free_cpu, free_ram, gate, cautious = room
     wanted = cores or policy["cores_per_job"]
     if core_cap and not cores:
         wanted = min(wanted, core_cap)
     memory = max(memory or 0, policy["job_memory_gb"])
     grant = min(wanted, max(1, free_cpu)) if policy["enabled"] and not cores else wanted
+    if cautious and policy["enabled"] and not cores:
+        grant = min(grant, max(1, policy["cores_per_job"] // 2))
     if policy["paused"]:
         return 0, grant, "已暂停接收新任务"
+    if gate:
+        return 0, grant, gate
     if free_slots <= 0:
         return 0, grant, "并发名额已满" if policy["enabled"] else "串行模式，等待当前任务结束"
     if free_ram < memory:
@@ -214,14 +253,20 @@ def _admission(job, policy, room, active, earlier_ready):
 
 
 def _snapshot(data, sample):
+    from .intervention import candidate
+
     policy = {**_defaults(sample), **data["policy"]}
     active = [j for j in data["jobs"].values() if j["state"] != "waiting"]
-    room = _headroom(sample, policy, active)
+    pressure = observe(data, sample, policy)
+    hold = current_hold(data)
+    room = _headroom(sample, policy, active, pressure, hold)
     slots, _, reason = _capacity(policy, room)
     earlier_ready = False
     rows = []
     for ident, j in data["jobs"].items():
         row = {k: j[k] for k in ("pid", "label", "cores", "memory_gb", "state")}
+        if j.get("stop_unavailable"):
+            row["stop_unavailable"] = j["stop_unavailable"]
         if j["state"] == "waiting":
             fits, grant, why = _admission(j, policy, room, active, earlier_ready)
             earlier_ready |= fits
@@ -231,7 +276,17 @@ def _snapshot(data, sample):
         rows.append(dict(row, id=ident, elapsed_s=max(0, time.time() - j["since"])))
     if any(j["state"] == "uncertain" for j in active):
         reason += "  ·  待核实任务仍保留预算"
+    selected = candidate(data, pressure)
+    stop_reason = None
+    if pressure["level"] == "critical" and not selected:
+        if data["pressure"].get("stopped") or data.get("claim"):
+            stop_reason = "本次内存告警已有停算请求，请核实实际进度"
+        else:
+            stop_reason = "无法确认可单独停止的本人专用求解，已限制新任务"
     return dict(sample, policy=policy, available_slots=slots, reason=reason,
+                memory_pressure=pressure, ai_hold=hold, events=data.get("events", []), stop_reason=stop_reason,
+                eligible_stop=(dict(ticket=selected["solve_ticket"], label=selected["label"])
+                               if selected else None),
                 reserved_cores=sum(j["cores"] for j in active),
                 reserved_memory_gb=sum(j["memory_gb"] for j in active),
                 running=len(active), waiting=len(rows) - len(active), jobs=rows)
@@ -240,6 +295,26 @@ def _snapshot(data, sample):
 def resource_status():
     sample = _sample()
     with _transaction(resource_directory()) as data:
+        return _snapshot(data, sample)
+
+
+def was_interrupted(ticket, ledger_id=None):
+    with _transaction(resource_directory()) as data:
+        if ledger_id is not None and ledger_id != data.get("ledger_id"):
+            raise RuntimeError("调度记录与提交时不符，无法核对停算状态")
+        return ticket in data.get("interrupted", {})
+
+
+def clear_ai_hold(hold_id: str):
+    """Operator-only. Never unpause the operator gate or reset pressure."""
+    sample = _sample()
+    with _transaction(resource_directory()) as data:
+        hold = current_hold(data)
+        if hold and hold["id"] != hold_id:
+            raise ValueError("暂停指令已更新，请刷新后重试")
+        if hold:
+            del data["ai_hold"]
+            event(data, "cleared", "操作员已解除 AI 临时暂停")
         return _snapshot(data, sample)
 
 
@@ -285,6 +360,7 @@ class Lease:
         if not math.isfinite(timeout_s) or timeout_s < 0:
             raise ValueError("invalid resource wait")
         self.id = uuid4().hex
+        self.closed = threading.Event()
         self.root = resource_directory()
         self.deadline = time.monotonic() + timeout_s
         self.cores = self.request = cores
@@ -310,7 +386,8 @@ class Lease:
                        requested_cores=self.request, requested_memory_gb=self.memory_gb, core_cap=self.core_cap)
             if now - job.get("updated", 0) >= 10:
                 job["updated"] = now
-            room = _headroom(sample, policy, active)
+            pressure = observe(data, sample, policy)
+            room = _headroom(sample, policy, active, pressure, current_hold(data))
             count, grant, reason = _admission(job, policy, room, active, False)
             if count:
                 # Eligible FIFO: compare flexible and fixed requests by the same rules.
@@ -322,13 +399,68 @@ class Lease:
                         break
             if count:
                 self.enabled = policy["enabled"]
+                self.ledger_id = data.setdefault("ledger_id", uuid4().hex)
                 self.cores = grant
                 self.memory_gb = memory
                 job.update(state="running", since=now, cores=grant, base_rss=_rss(job["pid"]))
                 return True
-            if time.monotonic() >= self.deadline:
-                raise ResourceBusy(f"RESOURCE_BUSY: {reason}")
-            return False
+        # Commit pressure and recovery state even when a zero-wait job is refused.
+        if time.monotonic() >= self.deadline:
+            raise ResourceBusy(f"RESOURCE_BUSY: {reason}")
+        return False
+
+    def _watch(self):
+        # Keep sampling even when the UI is closed and native Analyze blocks.
+        while not self.closed.wait(2):
+            try:
+                sample = _sample()
+                if self.closed.is_set():
+                    return
+                with _transaction(self.root) as data:
+                    if self.id not in data["jobs"]:
+                        return
+                    observe(data, sample, {**_defaults(sample), **data["policy"]})
+                    current_hold(data)
+            except (OSError, RuntimeError, ValueError, psutil.Error):
+                continue  # Admission still requires a fresh successful sample.
+
+    def monitor(self):
+        threading.Thread(target=self._watch, name="aedt-memory", daemon=True).start()
+        return self
+
+    def begin_solve(self, project_name=None, design_name=None, setup_name=None):
+        """Close the preflight gap. Rotate the stop capability on every setup."""
+        from .intervention import dedicated
+
+        sample = _sample()
+        with _transaction(self.root) as data:
+            job = data["jobs"][self.id]
+            policy = {**_defaults(sample), **data["policy"]}
+            pressure = observe(data, sample, policy)
+            hold = current_hold(data)
+            if job.get("stop_sent"):
+                raise MemoryStop("MEMORY_PROTECTION_STOP: 已请求停止，禁止继续提交")
+            if pressure["blocked"] or hold or policy["paused"]:
+                reason = pressure["reason"] if pressure["blocked"] else "已暂停派单"
+            else:
+                if (all(isinstance(s, str) and s.strip() for s in (project_name, design_name, setup_name))
+                        and dedicated(job)):
+                    job.pop("armed_at", None)
+                    job.update(solve_ticket=uuid4().hex, solve_since=time.time(),
+                               project_name=project_name, design_name=design_name, setup_name=setup_name)
+                    return job["solve_ticket"]
+                return
+        raise ResourceBusy(f"RESOURCE_BUSY: {reason}")
+
+    def finish_solve(self):
+        """Fence the previous setup before post-processing or another submit."""
+        with _transaction(self.root) as data:
+            job = data["jobs"][self.id]
+            job.pop("solve_ticket", None)
+            if job.get("stop_sent"):
+                event(data, "interrupted", "本轮已发出停算请求，结果不参与验收")
+                return True
+        return False
 
     def bind(self, pid: int, port: int | None = None):
         """Bind a pre-launch reservation to the resulting private desktop."""
@@ -344,11 +476,15 @@ class Lease:
             jobs[self.id].update(**target, base_rss=_rss(pid))
 
     def release(self, *, uncertain=False):
+        self.closed.set()
         with _transaction(self.root) as data:
             jobs = data["jobs"]
             if self.id not in jobs:
                 return
-            if uncertain and jobs[self.id]["state"] != "waiting":
+            if jobs[self.id].get("dispatching"):
+                jobs[self.id]["retiring"] = "uncertain" if uncertain else "idle"
+                jobs[self.id]["state"] = "uncertain"
+            elif uncertain and jobs[self.id]["state"] != "waiting":
                 jobs[self.id]["state"] = "uncertain"
             else:
                 del jobs[self.id]
@@ -357,7 +493,7 @@ class Lease:
         try:
             while not self._try():
                 time.sleep(min(1.5, max(.01, self.deadline - time.monotonic())))
-            return self
+            return self.monitor()
         except BaseException:
             self.release()
             raise
@@ -371,7 +507,7 @@ async def acquire_async(label, **kwargs):
             pending = asyncio.create_task(asyncio.to_thread(ticket._try))
             try:
                 if await asyncio.shield(pending):
-                    return ticket
+                    return ticket.monitor()
             except asyncio.CancelledError:
                 await pending
                 raise

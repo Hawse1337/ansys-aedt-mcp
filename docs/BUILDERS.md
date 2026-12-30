@@ -72,8 +72,8 @@ run_approved_builder(
 
 ## Windows GUI (recommended)
 
-[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/AEDT.Builder.Approver.exe).
-Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.8/v1.8.8.SHA256SUMS.txt).
+[Download AEDT Builder Approver for Windows](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.9/AEDT.Builder.Approver.exe).
+Check the executable against the [SHA-256 file](https://github.com/Hawse1337/ansys-aedt-mcp/releases/download/v1.8.9/v1.8.9.SHA256SUMS.txt).
 Exit the previous approval app before launching the new copy. AEDT can stay open.
 
 Press **Ctrl+4** for **仿真调度** to inspect the queue and adjust CPU, memory
@@ -85,6 +85,12 @@ while keeping a single solver task. Set `frequency_distribution="serial"`
 and omit `num_cores` and `num_gpus` in the policy and submission.
 Leave `num_tasks` unset or set it to `1`.
 A Builder that runs its own solve keeps its approved settings.
+
+The dashboard shows measured memory headroom, the five-second forecast,
+the critical threshold and recent events. When an AI client holds new starts,
+check the reason and countdown. Choose **仅解除 AI 暂停** to clear that hold
+early. Manual pauses and memory protection remain in effect. Builders that
+run their own solves are ineligible for emergency stop tickets.
 
 ![Pending requests and an automatic approval explanation with simulated data](approver.png)
 

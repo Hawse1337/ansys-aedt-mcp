@@ -119,6 +119,11 @@ GUARD POLICY (fail closed):
   AEDT_GUARD_ALLOW_CREATE, AEDT_GUARD_ATTACH_OPEN or AEDT_GUARD_SEARCH_DIRS yourself; those
   are human operator decisions in the client configuration, not autonomous defaults.
 - Call guard_status before a measured run; report scan.unmanaged and scan.enforcement.
+- Check get_resource_status before dispatch and while parallel solves are active.
+  Pause new work via protect_resources(reason) if memory is falling rapidly.
+  Only during measured critical pressure, if authorized, use the fresh
+  eligible_stop.ticket to request a clean stop of your latest dedicated solve.
+  Check the outcome. Never substitute abort_analysis, a PID, or a process kill.
 - Use export_saved_results for read-only HFSS export batches (CAD, settings, images,
   field plots, tables, S parameters, mesh, convergence, far fields). Use export_saved_fields
   for E/H point samples. For open designs use export_results, export_farfield_report,
@@ -369,8 +374,21 @@ def _visible_sessions() -> list[dict[str, Any]]:
 
 @mcp.tool()
 async def get_resource_status() -> dict[str, Any]:
-    """Read local solve capacity, reservations and queue without attaching to AEDT."""
+    """Read local capacity, memory_pressure, ai_hold and eligible_stop without attaching."""
     return await asyncio.to_thread(resource_status)
+
+
+@mcp.tool()
+async def protect_resources(reason: str, duration_s: int = 120, stop_ticket: str = "") -> dict[str, Any]:
+    """Temporarily hold new jobs (30–600s). No policy edits or automatic cancellation.
+
+    Only during critical measured memory pressure, pass the current eligible_stop.ticket
+    from get_resource_status to request one clean stop of your latest dedicated solve.
+    A request can lose progress. Acknowledgement does not prove the solver has exited.
+    Never substitute a PID, an older ticket or a generic abort if refused.
+    """
+    from aedt_guard.intervention import protect_resources as protect
+    return await asyncio.to_thread(protect, reason, duration_s, stop_ticket)
 
 
 @mcp.tool()
@@ -528,8 +546,10 @@ async def launch_aedt(
             pid=int(result["pid"]),
             port=int(result["port"]) if result.get("port") else None,
             version=selected_version,
-            non_graphical=non_graphical,
+            non_graphical=result.get("non_graphical", False) if result.get("recovered") else non_graphical,
             source="mcp.launch_aedt",
+            dedicated=(not mcp.operator_debug and non_graphical and not result.get("recovered")
+                       and result.get("non_graphical") is True),
         )
         managed_sessions.mark_verified(pid=int(result["pid"]))
         managed_ok = managed_sessions.is_managed(pid=int(result["pid"]))
@@ -1196,6 +1216,7 @@ async def run_approved_builder(
              "params": cleaned, "outdir": final_outdir},
             ensure_ascii=False, sort_keys=True,
         )[:500]
+        await asyncio.to_thread(lease.begin_solve)
         submitted = True
         result = await _worker_call(
             "run_approved_builder",
@@ -1349,6 +1370,10 @@ async def run_approved_builder(
                 )
             except Exception:  # noqa: BLE001 - cleanup best effort; do not block the tool
                 pass
+        if isinstance(exc, ResourceBusy) and not submitted:
+            return {"builder_id": builder_id, "refused": True, "executed": False,
+                    "status": "resource_busy", "reason_code": "RESOURCE_BUSY", "reason": str(exc),
+                    "provenance": provenance}
         if preflight:
             return {
                 "builder_id": builder_id, "run_id": execution_id, "executed": False, "refused": True,
@@ -1622,12 +1647,24 @@ async def _solve_call(
             if arguments.get("num_cores") is None:
                 arguments["num_cores"] = lease.cores // tasks
             arguments["use_auto_settings"] = False
+        single = (not wr90 and not mcp.operator_debug and not arguments.get("solve_in_batch")
+                  and not arguments.get("analyze_all_designs") and not arguments.get("run_in_thread")
+                  and arguments.get("machine", "localhost") == "localhost")
+        ticket = await asyncio.to_thread(
+            lease.begin_solve, arguments.get("project_name"), arguments.get("design_name"),
+            arguments.get("setup_name") if single else None,
+        )
+        if ticket:
+            arguments = dict(arguments, _resource_ticket=ticket)
         result = await _worker_call(
             command, pid=pid, port=port, arguments=arguments, timeout=timeout,
         )
         if (wr90 or arguments.get("blocking") or result.get("native_blocking") is True
                 or result.get("started") is False or result.get("api_returned_success") is False
                 or result.get("solver_completion_confirmed") is True):
+            if ticket and lease.finish_solve():
+                result.update(blocking_status="interrupted", reason_code="MEMORY_PROTECTION_STOP",
+                              solver_completion_confirmed=False, convergence_confirmed=False)
             return result
         if _solve_monitors.get(target) is not lease:
             uncertain = True  # Client detached while the solve was being submitted.
@@ -1637,19 +1674,29 @@ async def _solve_call(
             _forget_monitor(task)
             # A task can be cancelled even before the first poll begins.
             idle = (not task.cancelled() and task.exception() is None
-                    and task.result()["blocking_status"] == "completed")
+                    and task.result()["blocking_status"] in ("completed", "interrupted"))
             lease.release(uncertain=not idle)
 
-        monitor = asyncio.create_task(_poll_submitted_solve(
-            pid=pid, port=port, arguments=arguments, timeout=timeout, background=not poll,
-            blocking_timeout_s=blocking_timeout_s, blocking_poll_interval_s=blocking_poll_interval_s,
-        ))
+        async def track():
+            state = await _poll_submitted_solve(
+                pid=pid, port=port, arguments=arguments, timeout=timeout, background=not poll,
+                blocking_timeout_s=blocking_timeout_s, blocking_poll_interval_s=blocking_poll_interval_s,
+            )
+            if state["blocking_status"] == "completed" and ticket and lease.finish_solve():
+                state.update(blocking_status="interrupted", reason_code="MEMORY_PROTECTION_STOP")
+            return state
+
+        monitor = asyncio.create_task(track())
         _solve_monitors.update(dict.fromkeys(targets, monitor))
         monitor.add_done_callback(finish)
         handed_off = True
         if poll:
             result.update(await monitor)
         return result
+    except WorkerRemoteError as exc:
+        if exc.message.startswith("RESOURCE_BUSY:"):
+            raise ResourceBusy(exc.message) from exc
+        raise
     except (asyncio.CancelledError, TimeoutError, WorkerTimeoutError,
             WorkerProcessError, WorkerProtocolOutputError):
         uncertain = True
@@ -2030,9 +2077,15 @@ async def abort_analysis(
 
     This is a fixed control-plane tool: it calls PyAEDT's ``stop_simulations``
     with a clean stop and performs no geometry, solve-setup or report changes.
+    During memory blocks or AI holds, use protect_resources with a fresh
+    eligible_stop.ticket. This legacy tool cannot override those protections.
     """
     if (pid is None) == (port is None):
         raise ValueError("abort_analysis needs exactly one explicit AEDT pid or grpc port")
+    status = await asyncio.to_thread(resource_status)
+    if status["memory_pressure"]["blocked"] or status["ai_hold"]:
+        raise ValueError("Memory protection is active. Use protect_resources with the current "
+                         "eligible_stop.ticket. Do not fall back to an unrestricted abort.")
     return await _worker_call(
         "abort_analysis",
         pid=pid,

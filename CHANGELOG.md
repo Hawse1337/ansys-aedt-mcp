@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.8.9 - 2026-12-30
+
+- Track available RAM and Windows commit headroom in the shared scheduler.
+  Use a five-second forecast to limit or pause new starts and require 15
+  seconds of stable headroom before lifting a memory block.
+- Let AI clients hold new starts for 30–600 seconds with `protect_resources`.
+  Show the reason, countdown, memory trend and recent events in **仿真调度**.
+  Choose **仅解除 AI 暂停** to clear the AI hold independently.
+- Allow one explicit clean stop request per memory incident when measured
+  headroom reaches the lower of 4% of physical RAM and 16 GiB. Require the
+  current ticket for the latest eligible dedicated headless solve in the
+  same Windows user session. Verify solver state after acknowledgement.
+  On AEDT 2023 R1, protection is limited to new starts if native activity
+  or clean stop support cannot be verified.
+- Recheck live memory after acquiring the dispatch lock. Block legacy
+  abort requests during a memory block or an AI hold. If the original
+  scheduling ledger cannot be verified, keep recovery pending.
+
 ## 1.8.8 - 2026-12-27
 
 - Allow guarded HFSS sweeps with `frequency_distribution="serial"` to use

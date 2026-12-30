@@ -109,7 +109,8 @@ class OfficialMcpToolTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(expected.issubset(registered))
         self.assertIn("get_resource_status", registered)
-        self.assertEqual(len(registered), 75)
+        self.assertIn("protect_resources", registered)
+        self.assertEqual(len(registered), 76)
 
     async def test_targeted_status_and_connect_use_explicit_target(self):
         status = await mcp_server.check_aedt_status(pid=101)
